@@ -34,6 +34,11 @@ static int convert(const char* name)
 		if (f != stdin) fclose(f);
 		return 1;
 	}
+	if (h[14] || h[15]) {   // flags bits 16-31: incompatible bits this version does not know (absym.h); a symmetry (bits 1-2) is written as its canonical pairs
+		fprintf(stderr, "ab2keys: %s has header flags 0x%02x%02x%02x%02x this ab2keys cannot read (an unknown incompatible bit, see absym.h)\n", name, h[15], h[14], h[13], h[12]);
+		if (f != stdin) fclose(f);
+		return 1;
+	}
 	static unsigned char in[12 << 16];
 	size_t got, rest = 0;
 	unsigned long long n = 0;

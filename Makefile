@@ -1,8 +1,8 @@
 # gpusieve and its tools (see README.txt).
 #
-#   make            gpusieve, absort, absplit, ab2keys and gsc2ab
+#   make            gpusieve, absort, absplit, ab2keys, gsc2ab, abexpand and abhash
 #   make gpusieve   only the GPU siever, which needs the CUDA Toolkit (nvcc)
-#   make tools      only absort, absplit, ab2keys and gsc2ab, which need no CUDA
+#   make tools      only absort, absplit, ab2keys, gsc2ab, abexpand and abhash, which need no CUDA
 #   make clean
 #
 # Settings, on the command line (make CUDA_ARCH="70 80" NVCC_CCBIN=g++-13):
@@ -61,27 +61,33 @@ endif
 
 .PHONY: all tools clean
 all: gpusieve tools
-tools: absort absplit ab2keys gsc2ab
+tools: absort absplit ab2keys gsc2ab abexpand abhash
 
 # the glue's object differs with and without BOINC
 GLUE_OBJ = boinc_glue$(if $(filter 1,$(HAVE_BOINC)),_boinc).o
 $(GLUE_OBJ): boinc_glue.cpp boinc_glue.h Makefile
 	$(CXX) -std=c++17 $(OPT) $(GLUE_FLAGS) -c -o $@ $<
 
-gpusieve: gpusieve.cu gsc.h $(GLUE_OBJ) boinc_glue.h
+gpusieve: gpusieve.cu gsc.h absym.h gs_port.h $(GLUE_OBJ) boinc_glue.h
 	$(NVCC) $(NVCCFLAGS) -o $@ gpusieve.cu $(GLUE_OBJ) $(GS_LIBS)
 
-absort: absort.cpp
+absort: absort.cpp absym.h
 	$(CXX) -std=c++17 $(OPT) -fopenmp -o $@ $<
 
 absplit: absplit.c
 	$(CC) $(OPT) -o $@ $<
 
-gsc2ab: gsc2ab.cpp gsc.h
+gsc2ab: gsc2ab.cpp gsc.h absym.h
 	$(CXX) -std=c++17 $(OPT) -o $@ $<
 
 ab2keys: ab2keys.c
 	$(CC) $(OPT) -o $@ $<
 
+abexpand: abexpand.cpp absym.h
+	$(CXX) -std=c++17 $(OPT) -o $@ $<
+
+abhash: abhash.c
+	$(CC) $(OPT) -o $@ $<
+
 clean:
-	rm -f gpusieve absort absplit ab2keys gsc2ab boinc_glue.o boinc_glue_boinc.o
+	rm -f gpusieve absort absplit ab2keys gsc2ab abexpand abhash boinc_glue.o boinc_glue_boinc.o

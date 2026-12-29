@@ -6,6 +6,8 @@
 // -b: the bound (default 1048576 = 2^20). Pairs with b < B go to -small, the others to -large. At least one of the two
 //     outputs must be given; the pairs of a part without an output are only counted.
 // -side: the side in the headers of the outputs (0 or 1). Default: the side of the inputs, which must then agree.
+// The symmetry bits of the inputs' flags (1-2, a store of one pair per orbit, see absym.h) go to the outputs; the inputs
+// must agree on them.
 //
 // Use: survivors of gpusieve versions up to f764f7a contain the lattice basis vector (a0,b0) of each special-q without a
 // smoothness test. On a sieved side such as x - m with a large m its value is about m*b0, almost never smooth. It is a
@@ -30,6 +32,8 @@
 #define RECORD 12
 #define IN_SIZE ((size_t)RECORD << 20)    // 12 MB of whole records
 #define OUT_SIZE ((size_t)RECORD << 19)
+#define SYM_FLAGS 0xff06u                  // bits 1-2 of the header's flags: the symmetry; 8-15: its scale (absym.h)
+#define UNKNOWN_FLAGS 0xffff0000u          // incompatible bits this version does not know: refuse the file (absym.h)
 
 typedef struct
 {
@@ -50,7 +54,7 @@ static void out_flush(Output* o)
 	o->used = 0;
 }
 
-static int out_open(Output* o, uint32_t side)
+static int out_open(Output* o, uint32_t side, uint32_t flags)
 {
 	if (!o->name)
 	{
@@ -64,7 +68,7 @@ static int out_open(Output* o, uint32_t side)
 		return 1;
 	}
 	unsigned char h[16];
-	const uint32_t v[3] = { 1, side, 0 };
+	const uint32_t v[3] = { 1, side, flags };
 	memcpy(h, "NFAB", 4);
 	memcpy(h + 4, v, 12);
 	if (fwrite(h, 1, 16, o->f) != 16)
@@ -156,7 +160,7 @@ int main(int argc, char** argv)
 	}
 	const time_t t0 = time(NULL);
 	int opened = 0, status = 0;
-	uint32_t out_side = 0;
+	uint32_t out_side = 0, out_flags = 0;
 	for (int k = 0; k < ninputs && !status; k++)
 	{
 		const char* name = inputs[k];
@@ -168,7 +172,7 @@ int main(int argc, char** argv)
 			break;
 		}
 		unsigned char h[16];
-		uint32_t version = 0, in_side;
+		uint32_t version = 0, in_side, in_flags;
 		const int header_ok = fread(h, 1, 16, f) == 16 && memcmp(h, "NFAB", 4) == 0;
 		if (header_ok)
 		{
@@ -182,16 +186,35 @@ int main(int argc, char** argv)
 			break;
 		}
 		memcpy(&in_side, h + 8, 4);
+		memcpy(&in_flags, h + 12, 4);
+		if (in_flags & UNKNOWN_FLAGS)
+		{
+			fprintf(stderr, "absplit: %s has header flags 0x%x this absplit cannot read (an unknown incompatible bit, see absym.h)\n",
+				name, in_flags);
+			status = 1;
+			if (f != stdin) fclose(f);
+			break;
+		}
+		in_flags &= SYM_FLAGS;
 		if (!opened)
 		{
 			out_side = side >= 0 ? (uint32_t)side : in_side;
-			if (out_open(&small, out_side) || out_open(&large, out_side))
+			out_flags = in_flags;
+			if (out_open(&small, out_side, out_flags) || out_open(&large, out_side, out_flags))
 			{
 				status = 1;
 				if (f != stdin) fclose(f);
 				break;
 			}
 			opened = 1;
+		}
+		else if (in_flags != out_flags)
+		{
+			fprintf(stderr, "absplit: %s has the symmetry flags 0x%x, the inputs before it 0x%x (see absym.h)\n", name,
+				in_flags, out_flags);
+			status = 1;
+			if (f != stdin) fclose(f);
+			break;
 		}
 		else if (side < 0 && in_side != out_side)
 		{

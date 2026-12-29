@@ -7,6 +7,8 @@
 // checked; a damaged or truncated input stops gsc2ab with exit status 2 (so a BOINC validator can reject the result),
 // naming the file and the special-q after which it broke. The output is written to out.ab.part and renamed to out.ab only
 // when every input was read completely, so a failed conversion leaves no output behind.
+// A version-2 file (a symmetric sieved side, see absym.h) gives each pair in its canonical form, and the .ab header
+// carries the symmetry; the inputs must then all have the same one.
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "gsc.h"
+#include "absym.h"
 
 // a file read in chunks: buf[pos..] holds the bytes not yet decoded
 struct Reader {
@@ -57,8 +60,8 @@ int main(int argc, char** argv)
 		if (out && out != stdout) { fclose(out); remove(part.c_str()); }
 		return status;
 	};
-	uint32_t side0 = ~0u, logI0 = 0;
-	unsigned long long total = 0;
+	uint32_t side0 = ~0u, logI0 = 0, sym0 = 0;
+	unsigned long long total = 0, dropped = 0;
 	std::vector<uint8_t> wbuf;
 	for (const char* path : in) {
 		Reader R;
@@ -67,13 +70,18 @@ int main(int argc, char** argv)
 		uint32_t h[4];
 		if (R.avail() < 16 || memcmp(R.buf.data(), "GSC1", 4)) { fprintf(stderr, "%s: not a .gsc file\n", path); R.close(); return fail(2); }
 		memcpy(h, R.buf.data(), 16); R.pos = 16;
-		const uint32_t version = h[1], side = h[2], logI = h[3];
-		if (version != 1 || side > 2 || logI < 10 || logI > 19) { fprintf(stderr, "%s: unknown version or header\n", path); R.close(); return fail(2); }
+		// version 2: the symmetry's kind in bits 8-9 of the logI word and a scale k > 1 in bits 16-23 (absym.h)
+		const uint32_t version = h[1], side = h[2], logI = h[3] & 0xff,
+			sym = version == 2 ? ((h[3] >> 8) & absym::KIND_MASK) | (((h[3] >> 16) & 0xff) << absym::SCALE_SHIFT) : 0;
+		if ((version != 1 && version != 2) || side > 2 || logI < 10 || logI > 19 || (version == 1 && h[3] > 0xff)
+		    || (version == 2 && ((h[3] & 0xff00fc00u) || !(sym & absym::KIND_MASK) || !absym::valid(sym)))) {
+			fprintf(stderr, "%s: unknown version or header\n", path); R.close(); return fail(2);
+		}
 		if (side0 == ~0u) {
-			side0 = side; logI0 = logI;
-			if (out) { uint32_t ah[4] = {0, 1, side, 0}; memcpy(ah, "NFAB", 4); fwrite(ah, sizeof ah, 1, out); }
-		} else if (side != side0 || logI != logI0) {
-			fprintf(stderr, "%s: side or I differs from the first input\n", path); R.close(); return fail(1);
+			side0 = side; logI0 = logI; sym0 = sym;
+			if (out) { uint32_t ah[4] = {0, 1, side, absym::to_flags(sym)}; memcpy(ah, "NFAB", 4); fwrite(ah, sizeof ah, 1, out); }
+		} else if (side != side0 || logI != logI0 || sym != sym0) {
+			fprintf(stderr, "%s: side, I or symmetry differs from the first input\n", path); R.close(); return fail(1);
 		}
 		const uint64_t I = 1ull << logI, half = I >> 1;
 		gsc::Block B;
@@ -100,6 +108,7 @@ int main(int argc, char** argv)
 					const int64_t j = (int64_t)(key >> logI), i = (int64_t)(key & (I - 1)) - (int64_t)half;
 					int64_t a = i * B.a0 + j * B.a1, b = i * B.b0 + j * B.b1;
 					if (b < 0) { a = -a; b = -b; }
+					if (sym && !absym::canon(sym, a, b)) { dropped++; continue; }    // (gpusieve kept only keys that fit)
 					const uint32_t b32 = (uint32_t)b; memcpy(w, &a, 8); memcpy(w + 8, &b32, 4); w += 12;
 				}
 				fwrite(wbuf.data(), 1, w - wbuf.data(), out);
@@ -107,8 +116,9 @@ int main(int argc, char** argv)
 		}
 		R.close();
 		total += npairs;
-		if (info) printf("%s: %llu special-q (%llu .. %llu), %llu pairs, %.1f bits per pair (side %u, I = 2^%u)\n", path, nblocks,
-			q_first, q_last, npairs, npairs ? 8.0 * (nbytes - 16) / npairs : 0.0, side, logI);
+		if (info) printf("%s: %llu special-q (%llu .. %llu), %llu pairs, %.1f bits per pair (side %u, I = 2^%u%s%s)\n", path, nblocks,
+			q_first, q_last, npairs, npairs ? 8.0 * (nbytes - 16) / npairs : 0.0, side, logI, sym ? ", symmetric: " : "",
+			sym ? absym::name(sym) : "");
 	}
 	if (out) {
 		if (fflush(out) != 0) { perror(outf); return fail(1); }
@@ -117,7 +127,9 @@ int main(int argc, char** argv)
 			out = nullptr;
 			if (rename(part.c_str(), outf) != 0) { perror(outf); remove(part.c_str()); return 1; }
 		}
-		fprintf(stderr, "%llu pairs written\n", total);
+		fprintf(stderr, "%llu pairs written%s%s\n", total - dropped, sym0 ? ", canonical forms of the symmetry " : "",
+			sym0 ? absym::name(sym0) : "");
+		if (dropped) fprintf(stderr, "%llu pairs left out: their canonical form has b >= 2^32\n", dropped);
 	}
 	return 0;
 }

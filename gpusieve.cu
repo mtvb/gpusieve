@@ -20,6 +20,13 @@
 //   free GPU memory), with the buckets of one pass at a time
 //   -I A-B (A < B): the part of the -I B region that a run with -I A (same poly file and special-q) did not cover, to
 //   enlarge the region of special-q sieved before
+//   -skip 0..3: no bucket entries (and in even rows no small-prime hits) at points whose i and j share 2, 3, 5 or 7,
+//   which are never written (default 3; the output is the same at every level). -noscale: see lscale below.
+//   Symmetric polynomials (see absym.h): if the sieved side is even (no odd coefficients) and/or reciprocal (c_k =
+//   +-c_(d-k), one sign, with skew 1; or scaled by a prime k, e.g. x^8 + 16 with k = 2, with skew sqrt(k)), only the
+//   special-q roots that are the least of their orbit {r, -r, k/r, -k/r} are sieved and every pair is written in its
+//   canonical form, with the symmetry in the output's header; abexpand turns such a store back into every pair for
+//   NFS_factory. Automatic (not with -qfile or a checked dummy side); -nosym turns it off.
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -35,11 +42,13 @@
 #include <thread>
 #include <atomic>
 #include <functional>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <type_traits>
 #include <cuda_runtime.h>
 #include "boinc_glue.h"
+#include "gs_port.h"
 #include "gsc.h"
+#include "absym.h"
+#include "fproots.h"
 
 // CUDA errors: those that a later attempt on the same host can get past (no device or out of memory while other programs
 // use the GPU, a display watchdog, an ECC error) make a BOINC task exit temporarily, to be restarted from its checkpoint;
@@ -58,9 +67,9 @@
 }
 #define CHECK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) cuda_fail(e_, __FILE__, __LINE__); } while (0)
 
-typedef unsigned __int128 u128;
-typedef __int128 i128;
+typedef gs_i128 i128;
 #define MAXD 8                  // largest degree of the sieved polynomial
+static_assert(MAXD <= FP_MAXD, "fproots.h: FP_MAXD must cover MAXD");
 
 struct Poly {
 	std::string Y0s, Y1s = "1";   // rational side Y1*x + Y0, any size (decimal strings)
@@ -103,113 +112,31 @@ static uint64_t mod_str(const std::string& s, uint64_t m)
 	for (char ch : s) {
 		if (ch == '-') { neg = true; continue; }
 		if (ch < '0' || ch > '9') continue;
-		r = small ? (r * 10 + (uint64_t)(ch - '0')) % m : (uint64_t)(((u128)r * 10 + (uint64_t)(ch - '0')) % m);
+		r = small ? (r * 10 + (uint64_t)(ch - '0')) % m : gs_muladdmod(r, 10, (uint64_t)(ch - '0'), m);
 	}
 	return neg ? (r ? m - r : 0) : r;
 }
 
-static uint64_t invmod(uint64_t a, uint64_t m)  // m need not be prime; gcd(a,m) = 1
+// A special-q root r of a symmetric side is sieved iff it is the least of its orbit {r, -r (even), k/r, -k/r (recip,
+// k = 1 unless scaled)} mod q: the lattices of the others are its images under the symmetries. r = 0 (q | c0) is always
+// kept: under recip its partner is projective, which is not sieved.
+static bool keep_root(uint32_t sym, uint64_t q, uint64_t r)
 {
-	int64_t t = 0, nt = 1; int64_t r = (int64_t)m, nr = (int64_t)(a % m);
-	while (nr) { int64_t q = r / nr, tmp = t - q * nt; t = nt; nt = tmp; tmp = r - q * nr; r = nr; nr = tmp; }
-	return (uint64_t)(t < 0 ? t + (int64_t)m : t);
+	if (!sym || r == 0) return true;
+	uint64_t m = r;
+	if (sym & absym::EVEN) m = std::min(m, q - r);
+	if (sym & absym::RECIP) {
+		const uint64_t k = (uint64_t)absym::scale(sym);
+		if (k > 1 && q % k == 0) return true;
+		const uint64_t ri = k == 1 ? invmod(r, q) : gs_muladdmod(invmod(r, q), k % q, 0, q);
+		m = std::min(m, ri);
+		if (sym & absym::EVEN) m = std::min(m, q - ri);
+	}
+	return r == m;
 }
 
 // The sieved side: F(a,b) = sum c[k] a^k b^(d-k) (rational side: c = {Y0, Y1}), as decimal strings.
 static std::vector<std::string> g_spoly;
-
-// ---------------------------------------------------------------- polynomials over F_p (p < 2^63), for the roots of F
-struct FPol { int deg = -1; uint64_t c[2 * MAXD + 1]; };     // coefficients low to high; deg -1: the zero polynomial
-struct Fp {
-	uint64_t p;
-	uint64_t mul(uint64_t a, uint64_t b) const { return p < (1ull << 32) ? a * b % p : (uint64_t)((u128)a * b % p); }
-	uint64_t add(uint64_t a, uint64_t b) const { uint64_t s = a + b; return s >= p ? s - p : s; }
-	uint64_t sub(uint64_t a, uint64_t b) const { return a >= b ? a - b : a + (p - b); }
-	void trim(FPol& f) const { while (f.deg >= 0 && f.c[f.deg] == 0) f.deg--; }
-	void monic(FPol& f) const {
-		if (f.deg < 0) return;
-		uint64_t i = invmod(f.c[f.deg], p);
-		for (int k = 0; k <= f.deg; k++) f.c[k] = mul(f.c[k], i);
-	}
-	void rem(FPol& r, const FPol& m) const {              // r mod m, m monic
-		for (int k = r.deg; k >= m.deg; k--) {
-			uint64_t t = r.c[k];
-			if (t) for (int s = 0; s <= m.deg; s++) r.c[k - m.deg + s] = sub(r.c[k - m.deg + s], mul(t, m.c[s]));
-		}
-		if (r.deg >= m.deg) r.deg = m.deg - 1;
-		trim(r);
-	}
-	FPol mulmod(const FPol& a, const FPol& b, const FPol& m) const {
-		FPol r;
-		if (a.deg < 0 || b.deg < 0) return r;
-		r.deg = a.deg + b.deg;
-		for (int k = 0; k <= r.deg; k++) r.c[k] = 0;
-		for (int x = 0; x <= a.deg; x++) if (a.c[x]) for (int y = 0; y <= b.deg; y++) r.c[x + y] = add(r.c[x + y], mul(a.c[x], b.c[y]));
-		rem(r, m);
-		return r;
-	}
-	FPol powmod(const FPol& b, uint64_t e, const FPol& m) const {
-		FPol r; r.deg = 0; r.c[0] = 1;
-		if (m.deg == 0) { r.deg = -1; return r; }
-		for (int bit = 63 - __builtin_clzll(e); bit >= 0; bit--) { r = mulmod(r, r, m); if (e >> bit & 1) r = mulmod(r, b, m); }
-		return r;
-	}
-	FPol gcd(FPol a, FPol b) const {
-		trim(a); trim(b);
-		while (b.deg >= 0) { monic(b); rem(a, b); std::swap(a, b); }
-		monic(a);
-		return a;
-	}
-	FPol divexact(FPol a, const FPol& m) const {          // a / m, m monic and dividing a
-		FPol q; q.deg = a.deg - m.deg;
-		for (int k = a.deg; k >= m.deg; k--) {
-			uint64_t t = a.c[k]; q.c[k - m.deg] = t;
-			if (t) for (int s = 0; s <= m.deg; s++) a.c[k - m.deg + s] = sub(a.c[k - m.deg + s], mul(t, m.c[s]));
-		}
-		return q;
-	}
-	void split(const FPol& g, std::vector<uint64_t>& out) const {   // g monic, a product of distinct linear factors; p odd
-		if (g.deg <= 0) return;
-		if (g.deg == 1) { out.push_back(g.c[0] ? p - g.c[0] : 0); return; }
-		for (uint64_t a = 1;; a++) {                      // Cantor-Zassenhaus: gcd(g, (x+a)^((p-1)/2) - 1)
-			FPol b; b.deg = 1; b.c[0] = a % p; b.c[1] = 1;
-			FPol w = powmod(b, (p - 1) / 2, g);
-			if (w.deg < 0) { w.deg = 0; w.c[0] = p - 1; } else w.c[0] = sub(w.c[0], 1);
-			trim(w);
-			FPol h = gcd(g, w);
-			if (h.deg > 0 && h.deg < g.deg) { split(h, out); split(divexact(g, h), out); return; }
-		}
-	}
-};
-
-// distinct roots in F_p of the polynomial with coefficients f[0..d] (reduced mod p), ascending; false if it is 0 mod p
-static bool roots_mod_p(const uint64_t* f, int d, uint64_t p, std::vector<uint64_t>& out)
-{
-	out.clear();
-	Fp F{p}; FPol g; g.deg = d;
-	for (int k = 0; k <= d; k++) g.c[k] = f[k];
-	F.trim(g);
-	if (g.deg < 0) return false;
-	if (g.deg == 0) return true;
-	if (p < 2048) {
-		for (uint64_t x = 0; x < p; x++) {
-			uint64_t v = 0;
-			for (int k = g.deg; k >= 0; k--) v = (v * x + g.c[k]) % p;
-			if (v == 0) out.push_back(x);
-		}
-		return true;
-	}
-	F.monic(g);
-	FPol x; x.deg = 1; x.c[0] = 0; x.c[1] = 1;
-	FPol h = F.powmod(x, p, g);                           // x^p - x mod g: its gcd with g is the product of the x - r
-	for (int k = h.deg + 1; k <= 1; k++) h.c[k] = 0;
-	if (h.deg < 1) h.deg = 1;
-	h.c[1] = F.sub(h.c[1], 1);
-	F.trim(h);
-	F.split(F.gcd(g, h), out);
-	std::sort(out.begin(), out.end());
-	return true;
-}
 
 // the sieved polynomial mod m
 static void spoly_mod(uint64_t m, uint64_t* f)
@@ -246,7 +173,7 @@ static uint64_t lin_root(uint64_t m)
 {
 	uint64_t y0 = mod_str(g_spoly[0], m), y1 = mod_str(g_spoly[1], m);
 	uint64_t r = y0 ? m - y0 : 0;
-	return (uint64_t)((u128)r * invmod(y1, m) % m);
+	return m < (1ull << 32) ? r * invmod(y1, m) % m : gs_muladdmod(r, invmod(y1, m), 0, m);   // r, inverse < m
 }
 
 
@@ -285,12 +212,12 @@ static std::vector<uint64_t> primes_in(uint64_t lo, uint64_t hi)
 	return out;
 }
 
-// body(k) for k = 0 .. n-1 on nthreads threads (blocks of 64 indices)
-static void parallel_for(size_t n, int nthreads, const std::function<void(size_t)>& body)
+// body(k) for k = 0 .. n-1 on nthreads threads (blocks of `grain` indices)
+static void parallel_for(size_t n, int nthreads, const std::function<void(size_t)>& body, size_t grain = 64)
 {
-	nthreads = (int)std::max<size_t>(1, std::min<size_t>(nthreads, (n + 63) / 64));
+	nthreads = (int)std::max<size_t>(1, std::min<size_t>(nthreads, (n + grain - 1) / grain));
 	std::atomic<size_t> next{0};
-	auto work = [&]() { for (;;) { size_t s = next.fetch_add(64); if (s >= n) break; for (size_t k = s; k < std::min(n, s + 64); k++) body(k); } };
+	auto work = [&]() { for (;;) { size_t s = next.fetch_add(grain); if (s >= n) break; for (size_t k = s; k < std::min(n, s + grain); k++) body(k); } };
 	std::vector<std::thread> th;
 	for (int t = 1; t < nthreads; t++) th.emplace_back(work);
 	work();
@@ -299,7 +226,8 @@ static void parallel_for(size_t n, int nthreads, const std::function<void(size_t
 
 // Jin: with -I A-B, the J of the inner region (that of -I A); the basis does not depend on I, so the inner region is
 // -2^(A-1) <= i < 2^(A-1), 0 <= j < Jin of this lattice
-struct QLattice { uint64_t q, r; int64_t a0, b0, a1, b1; uint32_t J; uint32_t Jin = 0; };
+// lmax: log2 of the largest |F(a,b)/q| of the sieved side over the region (sizes the log scale of the sieve bytes)
+struct QLattice { uint64_t q, r; int64_t a0, b0, a1, b1; uint32_t J; uint32_t Jin = 0; double lmax = 0; };
 
 // ---------------------------------------------------------------- las' choice of J
 // F(a,b) = sum c[k] a^k b^(d-k) of one side as doubles; sq: the special-q side (norms divided by q)
@@ -388,7 +316,38 @@ template <typename T> static std::vector<T> homography(const std::vector<T>& c, 
 	return r;
 }
 
+// reduce_q works with the quadratic form (a^2 + s^2 b^2) * 2^-ex in 128 bits: its values start below about
+// q^2 * 2^(53 - log2 s^2) and only shrink, and the reduction needs 3 bits above them. False if that does not fit (a skew
+// far below 1 with special-q near 2^32, e.g. s 0.02 with q 2^31), where the reduction would silently give a wrong basis.
+static bool reduce_q_fits(uint64_t qmax, double skew)
+{
+	int ex; frexp(skew * skew, &ex); ex -= 53;
+	const double bits = 2 * log2((double)qmax + 1) + (ex < 0 ? -ex : 0) + (ex > 0 ? ex + 53 : 0);
+	return bits <= 124;
+}
+
 // CADO generic_skew_gauss (quadratic form a^2 + s^2 b^2 with s^2 = mz * 2^ex) followed by sieve_info_adjust_IJ (strategy 0).
+
+// log2 of the largest |F(a,b)/q| of the special-q side (the sieved one) over |i| <= I/2, 0 <= j < L.J of the lattice L
+// (at least 0): the log sums of the sieve bytes stay near it (see lscale)
+static double sq_lmax(const QLattice& L, int logI)
+{
+	const double Id = (double)(1u << logI), qd = (double)L.q;
+	for (const Side& S : g_sides) {
+		if (!S.sq) continue;
+		double v;
+		if (S.c.size() == 2) {
+			const double alpha = (S.c[1] * (double)L.a0 + S.c[0] * (double)L.b0) / qd, beta = (S.c[1] * (double)L.a1 + S.c[0] * (double)L.b1) / qd;
+			v = fabs(alpha) * Id / 2 + fabs(beta) * L.J;
+		} else {
+			std::vector<double> fij = homography<double>(S.c, (double)L.a0, (double)L.b0, (double)L.a1, (double)L.b1);
+			for (double& x : fij) x /= qd;
+			v = RectNorm(fij)(Id / 2, (double)L.J);
+		}
+		return log2(std::max(v, 1.0));
+	}
+	return 0;
+}
 
 static QLattice reduce_q(uint64_t q, uint64_t r, double skew, int logI)
 {
@@ -459,6 +418,7 @@ static QLattice reduce_q(uint64_t q, uint64_t r, double skew, int logI)
 	uint32_t lines = 1u << std::max(16 - logI, 0);       // LOG_BUCKET_REGION = 16: round down to whole bucket regions
 	J = (J / lines) * lines;
 	L.J = J;
+	L.lmax = sq_lmax(L, logI);
 	return L;
 }
 
@@ -479,6 +439,22 @@ struct DevFB {
 #endif
 #define R_SKIP 0xffffffffu      // no hits in the sieve region (p == q, vertical line, ...)
 #define R_PROJ 0xfffffffeu      // projective: p divides every value of the rows j = 0 (mod p)
+
+// Points whose (i,j) have a common factor are never written (the survivor test drops them), so with -skip their bucket
+// entries are not written either: the bucket fill is bound by L2 transactions (an atomic and a scattered store per entry),
+// and a quarter of all points have i and j even, 1/12 more 3 | gcd, about 4 % more 5 or 7 | gcd. x = i + I/2 with I/2
+// even, so i = x (mod 2); (I/2) mod 3, 5, 7 are h3, h5, h7. Level 1: 2, 2: and 3, 3: and 5, 7.
+struct SkipC { int level; uint32_t h3, h5, h7; };
+__host__ __device__ inline SkipC make_skip(int level, uint32_t I) { return SkipC{level, (I >> 1) % 3u, (I >> 1) % 5u, (I >> 1) % 7u}; }
+__device__ __forceinline__ bool skip_pt(const SkipC& s, uint32_t x, uint32_t j)
+{
+	if (s.level <= 0) return false;
+	if (((x | j) & 1u) == 0) return true;
+	if (s.level >= 2 && j % 3u == 0 && x % 3u == s.h3) return true;
+	if (s.level >= 3 && ((j % 5u == 0 && x % 5u == s.h5) || (j % 7u == 0 && x % 7u == s.h7))) return true;
+	return false;
+}
+
 
 __device__ __forceinline__ uint32_t d_mod(int64_t x, uint32_t p) { int64_t r = x % (int64_t)p; return (uint32_t)(r < 0 ? r + p : r); }
 __device__ uint32_t d_invmod(uint32_t a, uint32_t m)
@@ -573,6 +549,14 @@ __global__ void k_transform(DevFB fb, uint64_t q, int64_t a0, int64_t b0, int64_
 	fb.R[k] = (uint32_t)((uint64_t)(B ? p - B : 0) * inv % p);
 }
 
+// the entries' logs, round(s * log2 of the prime): s = lscale, 1 unless the values come near 2^255 (a small entry's prime
+// is its base; a large entry is a prime)
+__global__ void k_logp(const uint32_t* base, const uint32_t* p, uint8_t* logp, int nsmall, int n, double s)
+{
+	const int k = blockIdx.x * blockDim.x + threadIdx.x;
+	if (k < n) logp[k] = (uint8_t)llround(s * log2((double)(k < nsmall ? base[k] : p[k])));
+}
+
 // Franke-Kleinjung: reduce the lattice {(i,j): i = j*R mod p} for width I to warp (-mi0,j0), step (i1,j1).
 __device__ bool fk_reduce(uint32_t p, uint32_t R, uint32_t I, uint32_t& mi0, uint32_t& j0, uint32_t& i1, uint32_t& j1)
 {
@@ -617,7 +601,7 @@ __device__ __forceinline__ void fk_step(uint32_t& x, uint32_t& j, uint32_t I, ui
 template <bool INNER, bool SKIP>
 __global__ void k_buckets(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jhi, uint2* st, bool resume,
                           uint32_t* bucket, uint32_t* count, uint32_t cap, unsigned long long* dropped,
-                          uint32_t jin, uint32_t xlo, uint32_t xhi)
+                          uint32_t jin, uint32_t xlo, uint32_t xhi, SkipC sk)
 {
 	const uint32_t I = 1u << logI, shift = logI - logR, rmask = (1u << logR) - 1;
 	for (int k = fb.nsmall + fb.nline + blockIdx.x * blockDim.x + threadIdx.x; k < fb.n; k += gridDim.x * blockDim.x) {
@@ -638,7 +622,7 @@ __global__ void k_buckets(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, 
 		if (!SKIP && resume) { const uint2 s = st[k - fb.nsmall]; x = s.x; j = s.y; }
 		else if (!resume) { x = I >> 1; j = 0; fk_step(x, j, I, mi0, j0, i1, j1); }     // x = i + I/2: the first hit after (0,0)
 		while (j < jhi) {
-			if (!INNER || j >= jin || x < xlo || x >= xhi) {
+			if ((!INNER || j >= jin || x < xlo || x >= xhi) && !skip_pt(sk, x, j)) {
 				const size_t g = ((size_t)(j - jlo) << shift) | (x >> logR);
 				uint32_t slot = atomicAdd(&count[g * CPAD], 1u);
 				if (slot < cap) bucket[g * cap + slot] = ((x & rmask) << 8) | lp;
@@ -662,7 +646,7 @@ __device__ __forceinline__ bool fk_next(uint32_t& x, uint32_t& j, uint32_t I, ui
 }
 __global__ void __launch_bounds__(1024, 1)
 k_buckets2(DevFB fb, uint32_t logI, uint32_t J, const int* chunk, uint32_t* bucket, uint32_t* count, uint32_t cap,
-           unsigned long long* dropped, uint32_t jin, uint32_t xlo, uint32_t xhi)
+           unsigned long long* dropped, uint32_t jin, uint32_t xlo, uint32_t xhi, SkipC sk)
 {
 	extern __shared__ uint32_t hist[];           // J counters
 	const uint32_t I = 1u << logI;
@@ -675,7 +659,7 @@ k_buckets2(DevFB fb, uint32_t logI, uint32_t J, const int* chunk, uint32_t* buck
 		uint32_t mi0, j0, i1, j1;
 		if (!fk_reduce(fb.p[k], R, I, mi0, j0, i1, j1)) continue;
 		uint32_t x = I >> 1, j = 0;
-		for (;;) { fk_next(x, j, I, mi0, j0, i1, j1); if (j >= J) break; if (j >= jin || x < xlo || x >= xhi) atomicAdd(&hist[j], 1u); }
+		for (;;) { fk_next(x, j, I, mi0, j0, i1, j1); if (j >= J) break; if ((j >= jin || x < xlo || x >= xhi) && !skip_pt(sk, x, j)) atomicAdd(&hist[j], 1u); }
 	}
 	__syncthreads();
 	for (uint32_t r = threadIdx.x; r < J; r += blockDim.x) {
@@ -692,7 +676,7 @@ k_buckets2(DevFB fb, uint32_t logI, uint32_t J, const int* chunk, uint32_t* buck
 		for (;;) {
 			fk_next(x, j, I, mi0, j0, i1, j1);
 			if (j >= J) break;
-			if (j < jin && x >= xlo && x < xhi) continue;
+			if ((j < jin && x >= xlo && x < xhi) || skip_pt(sk, x, j)) continue;
 			uint32_t slot = atomicAdd(&hist[j], 1u);
 			if (slot < cap) bucket[(size_t)j * cap + slot] = (x << 8) | lp;
 			else atomicAdd(dropped, 1ull);
@@ -745,6 +729,14 @@ template <int MODE> __device__ __forceinline__ void entry_start(const DevFB& fb,
 	if (R >= R_PROJ) return;
 	p = fb.p[k]; lp = fb.logp[k]; st = region_start<MODE>(j, R, p, fb.minv[k], I, x0);
 }
+// -skip 1 or more, in an even row: only the odd columns are sieved (i and j even: not coprime). The region's first column x0 is
+// even, so a column's parity is that of x. An odd modulus then steps 2*step from its first odd hit; an even one (a power
+// of 2) has hits of one parity only, and none here if they are even.
+__device__ __forceinline__ void odd_only(uint32_t& st, uint32_t& step, uint32_t RS)
+{
+	if (step & 1) { if (!(st & 1)) st += step; step <<= 1; }
+	else if (!(st & 1)) st = RS;
+}
 
 // one block per region (blocks loop over the regions when the grid is smaller): small primes into shared memory, then the
 // region's bucket, then the survivors. 3 blocks of 512 threads per SM: the shared memory (32 KB per block for I = 2^15) allows no more
@@ -761,8 +753,8 @@ struct NormPoly { float G[MAXD + 1]; int d; float invS; };
 template <int MODE, bool POLY> __global__ void __launch_bounds__(512, ROWS_MINB)
 k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const uint32_t* bucket, const uint32_t* count, uint32_t cap,
                        int64_t a0, int64_t b0, int64_t a1, int64_t b1, float alpha, float beta, NormPoly np, float log_scale,
-                       float mfb_slack, bool dummy, long long c1, long long c0, float dummy_bits,
-                       OutPair* out, unsigned int* nout, unsigned int maxout, uint32_t jin, uint32_t xlo, uint32_t xhi)
+                       float mfb_slack, float lsc, bool dummy, long long c1, long long c0, float dummy_bits,
+                       OutPair* out, unsigned int* nout, unsigned int maxout, uint32_t jin, uint32_t xlo, uint32_t xhi, bool rowskip)
 {
 	extern __shared__ uint32_t sh[];
 	const uint32_t I = 1u << logI, RS = 1u << logR, shift = MODE == ONE_REGION ? 0 : logI - logR, rpr = 1u << shift;
@@ -780,6 +772,7 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 	uint32_t bonus = 0;             // log sum of the projective entries dividing every value of this row
 	for (uint32_t t = 0; t < nproj; t++) { int k = fb.proj[t]; if (j % fb.p[k] == 0) bonus += fb.logp[k]; }
 	__syncthreads();
+	const bool ev = rowskip && !(j & 1);     // -skip: an even row, only its odd columns are sieved
 	// tiny primes (p < tiny, default 64): all threads share each prime. Larger primes have too few hits in a region for all
 	// threads to share them (in tests, the rows took twice as long with tiny 1024 as with 64).
 	// Here and for the medium primes, the lanes of a warp first compute the starts of up to 32 entries, one each, and pass
@@ -789,6 +782,7 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 	for (int k0 = 0; k0 < fb.ktiny; k0 += 32) {
 		uint32_t p, st, lp;
 		entry_start<MODE>(fb, k0 + (int)lane, fb.ktiny, j, I, x0, RS, p, st, lp);
+		if (ev) odd_only(st, p, RS);
 		for (int e = 0; e < min(32, fb.ktiny - k0); e++) {
 			const uint32_t pe = __shfl_sync(0xffffffffu, p, e), le = __shfl_sync(0xffffffffu, lp, e);
 			for (uint32_t x = __shfl_sync(0xffffffffu, st, e) + threadIdx.x * pe; x < RS; x += blockDim.x * pe) add_log(sh, x, le);
@@ -798,7 +792,8 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 	for (uint32_t t = 0; t < npart; t++) {
 		const uint4 e = fb.part[t];
 		if (j % e.z) continue;
-		const uint32_t m2 = e.x, start = region_start<MODE>(j / e.z, e.y, m2, 0xffffffffu / m2, I, x0);
+		uint32_t m2 = e.x, start = region_start<MODE>(j / e.z, e.y, m2, 0xffffffffu / m2, I, x0);
+		if (ev) odd_only(start, m2, RS);
 		for (uint32_t x = start + threadIdx.x * m2; x < RS; x += blockDim.x * m2) add_log(sh, x, e.w);
 	}
 	// medium primes (tiny <= p < med, default 2048): one warp each, whose lanes share the hits. With one thread per prime the
@@ -811,6 +806,7 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 		for (int k0 = fb.ktiny + 32 * (int)warp; k0 < fb.kmed; k0 += 32 * (int)nwarp) {
 			uint32_t p, st, lp;
 			entry_start<MODE>(fb, k0 + (int)lane, fb.kmed, j, I, x0, RS, p, st, lp);
+			if (ev) odd_only(st, p, RS);
 			for (int e = 0; e < min(32, fb.kmed - k0); e++) {
 				const uint32_t pe = __shfl_sync(0xffffffffu, p, e), le = __shfl_sync(0xffffffffu, lp, e);
 				for (uint32_t x = __shfl_sync(0xffffffffu, st, e) + lane * pe; x < RS; x += 32 * pe) add_log(sh, x, le);
@@ -822,8 +818,9 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 		uint32_t p = fb.p[k];
 		uint32_t R = fb.R[k];
 		if (R >= R_PROJ) continue;
-		uint32_t lp = fb.logp[k];
-		for (uint32_t x = region_start<MODE>(j, R, p, fb.minv[k], I, x0); x < RS; x += p) add_log(sh, x, lp);
+		uint32_t lp = fb.logp[k], st = region_start<MODE>(j, R, p, fb.minv[k], I, x0);
+		if (ev) odd_only(st, p, RS);
+		for (uint32_t x = st; x < RS; x += p) add_log(sh, x, lp);
 	}
 	// line primes (I <= p < -line): at most one hit per row, at x = (j*R + I/2) mod p (the Franke-Kleinjung walk of the
 	// buckets enumerates the same points; R = 0 has only non-coprime ones). Testing each such prime in each region is
@@ -839,7 +836,7 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 		while (r < 0) r += p;
 		while (r >= (int64_t)p) r -= p;
 		const uint32_t x = (uint32_t)r - x0;
-		if (x < RS) add_log(sh, x, fb.logp[k]);
+		if (x < RS && !(ev && !(x & 1))) add_log(sh, x, fb.logp[k]);
 	}
 	// large primes from the bucket of this region
 	uint32_t n = min(count[(size_t)g * CPAD], cap);
@@ -857,7 +854,8 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 		for (int k = MAXD; k >= 0; k--) { if (k <= np.d) { hc[k] = np.G[k] * pw; pw *= u; } else hc[k] = 0.f; }
 		t0 = ((float)x0 - (float)(I >> 1)) * np.invS;
 	}
-	for (uint32_t x = threadIdx.x; x < RS; x += blockDim.x) {
+	const uint32_t xs = ev ? 2 : 1;   // -skip: only the odd columns of an even row
+	for (uint32_t x = threadIdx.x * xs + (xs - 1); x < RS; x += blockDim.x * xs) {
 		if (j < jin && x0 + x >= xlo && x0 + x < xhi) continue;
 		float lv;                       // log2 of the value/q scaled by 2^-log_scale
 		if (POLY) {
@@ -880,8 +878,9 @@ k_rows(DevFB fb, uint32_t logI, uint32_t logR, uint32_t jlo, uint32_t jn, const 
 				lv = (float)log2(fmax(fabs(vd), 1e-300));
 			}
 		} else lv = __log2f(fmaxf(fabsf(fmaf(alpha, (float)x, bj)), 1e-30f));
-		const float thr = lv + log_scale - mfb_slack;   // value/q = 2^(lv + log_scale)
-		if ((float)(bytes[x] + bonus) < thr) continue;
+		const float thr = (lv + log_scale - mfb_slack) * lsc;   // value/q = 2^(lv + log_scale); lsc: the log scale of the bytes
+		const float sum = (float)(bytes[x] + bonus);
+		if (sum < thr) continue;
 		int64_t i = (int64_t)(x0 + x) - (int64_t)(I >> 1);
 		int64_t b = i * b0 + (int64_t)j * b1;
 		if (b == 0) continue;
@@ -902,6 +901,8 @@ int main(int argc, char** argv)
 	const char* polyf = nullptr; const char* outf = nullptr; const char* qfile = nullptr;
 	int logI = 15, logIin = 0; uint64_t lim = 25000000; int mfb = 56; double slack = 12;   // logIin: A of -I A-B (0: none)
 	uint64_t q0 = 0, q1 = 0; long nrandom = 0; uint32_t tiny = 64, med = 2048; long long line_opt = -1; int verbose = 0; double dummy_bits = 0; int oldbuckets = 1;
+	int skip_level = 3, noscale = 0;   // see -skip, -noscale
+	bool nosym = false;                // see -nosym
 	int lanes = 1, bblocks = 0, rblocks = 0; double progress_s = 60; int side = -1; const char* dumpfb = nullptr; double maxout_m = 16;
 	long nparts_opt = 0;
 	int nthreads = (int)std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
@@ -951,6 +952,9 @@ int main(int argc, char** argv)
 		else if (s == "-dumpfb") dumpfb = nxt();
 		else if (s == "-maxout") maxout_m = atof(nxt());
 		else if (s == "-parts") nparts_opt = atol(nxt());
+		else if (s == "-skip") skip_level = std::max(0, std::min(3, atoi(nxt())));
+		else if (s == "-noscale") noscale = 1;
+		else if (s == "-nosym") nosym = true;
 		else { fprintf(stderr, "unknown option %s\n", s.c_str()); return 1; }
 	}
 	if (!polyf || (!dumpfb && (!outf || (!qfile && (!q0 || !q1))))) { fprintf(stderr, "usage: see the top of gpusieve.cu\n"); return 1; }
@@ -1010,6 +1014,19 @@ int main(int argc, char** argv)
 		fprintf(stderr, "sieving side %d (degree %d) with the special-q on it; side %d: %s\n", side, sdeg, 1 - side,
 			other.empty() ? "absent" : dummy ? buf : dummy_bits > 0 ? "not checked (coefficients above 64 bits)" : "not checked (-dummybits 0)");
 	}
+	// a symmetric sieved side: one special-q root per orbit, canonical pairs (absym.h). Not with -qfile (las' special-q are
+	// taken as they are) or a checked dummy side (its values have no such symmetry).
+	uint32_t sym = absym::NONE;
+	{
+		const uint32_t found = poly_norm ? absym::detect(g_spoly, P.skew) : absym::NONE;
+		if (found && !nosym && !qfile && !dummy) {
+			sym = found;
+			fprintf(stderr, "side %d is symmetric (%s): sieving the special-q roots that are the least of their orbit, writing one "
+				"pair per orbit (expand the store with abexpand)\n", side, absym::name(sym));
+		} else if (found)
+			fprintf(stderr, "side %d is symmetric (%s), not used (%s)\n", side, absym::name(found),
+				nosym ? "-nosym" : qfile ? "-qfile" : "the dummy side is checked");
+	}
 	if (logI < 10 || logI > 19) { fprintf(stderr, "-I must be between 10 and 19\n"); return 1; }
 	if (logIin && qfile) { fprintf(stderr, "-I A-B cannot be used with -qfile\n"); return 1; }
 	const uint32_t I = 1u << logI;
@@ -1022,21 +1039,21 @@ int main(int argc, char** argv)
 	auto t_start = std::chrono::steady_clock::now();
 
 	// factor base: primes up to lim; prime powers below I for the small primes. The large entries (p >= I, nearly all of
-	// them) are built in chunks of the range by a segmented sieve, straight into arrays of p, y0 and y1 (12 bytes per
-	// entry; base = p and logp follow from p), so that the host needs little more than the factor base itself.
+	// them: 203M at lim 2^32) are built in chunks of the range by a segmented sieve, a batch of chunks at a time on the
+	// host threads, and each batch is copied to the GPU while the next is built. So the host holds only two batches
+	// (under 100 MB) instead of the whole factor base: building it whole (12 bytes per entry, its chunks and their concatenation
+	// at once, then a 4-byte copy of the moduli kept for the run) took 4.5 GB at lim 2^32 and kept 1 GB.
 	if (lim >= (1ull << 32)) { fprintf(stderr, "lim must be below 2^32\n"); return 1; }
 	const std::vector<uint32_t> sieve_primes = base_primes((uint32_t)sqrtl((long double)lim) + 2);
-	struct E { uint32_t p, base, y0, y1; uint8_t lg; };
+	struct E { uint32_t p, base, y0, y1; };          // (logs: k_logp, once the scale is known)
 	std::vector<E> small;
-	auto lgp = [](uint64_t p) { return (uint8_t)lround(log2((double)p)); };
-	std::vector<uint32_t> lpv, ly0, ly1;                 // large entries
 	{
 		std::vector<uint32_t> sp;                        // primes below I (and up to lim)
 		seg_primes(2, std::min<uint64_t>(I, lim + 1), sieve_primes, sp);
 		if (!poly_norm) {       // linear: (y1, y0) = (c1, c0) mod p^k
 			for (uint32_t p : sp)
 				for (uint64_t pk = p; pk < I; pk *= p)
-					small.push_back({(uint32_t)pk, p, (uint32_t)mod_str(g_spoly[0], pk), (uint32_t)mod_str(g_spoly[1], pk), lgp(p)});
+					small.push_back({(uint32_t)pk, p, (uint32_t)mod_str(g_spoly[0], pk), (uint32_t)mod_str(g_spoly[1], pk)});
 		} else {                // degree >= 2: one entry per root, (y1, y0) = (1, -r) or (-s, 1) mod p^k
 			uint64_t f[MAXD + 1], rv[MAXD + 1];
 			std::vector<uint64_t> roots, s;
@@ -1046,27 +1063,116 @@ int main(int argc, char** argv)
 				const bool proj = f[sdeg] == 0;
 				for (uint64_t m = p; m < I && !roots.empty(); m *= p) {      // affine roots mod p^k, lifted from those mod p^(k-1)
 					if (m > p) { spoly_mod(m, f); roots = lift_roots(f, sdeg, m, p, roots); }
-					for (uint64_t r : roots) small.push_back({(uint32_t)m, p, (uint32_t)((m - r) % m), 1, lgp(p)});
+					for (uint64_t r : roots) small.push_back({(uint32_t)m, p, (uint32_t)((m - r) % m), 1});
 				}
 				s.assign(proj ? 1 : 0, 0);                                    // projective: roots s = 0 mod p of the reversed polynomial
 				for (uint64_t m = p; m < I && !s.empty(); m *= p) {
 					if (m > p) { spoly_mod(m, f); for (int k = 0; k <= sdeg; k++) rv[k] = f[sdeg - k]; s = lift_roots(rv, sdeg, m, p, s); }
-					for (uint64_t x : s) small.push_back({(uint32_t)m, p, 1, (uint32_t)((m - x) % m), lgp(p)});
+					for (uint64_t x : s) small.push_back({(uint32_t)m, p, 1, (uint32_t)((m - x) % m)});
 				}
 			}
 		}
-		if ((uint64_t)I <= lim) {
-			const uint64_t lo = I, hi = lim + 1;
-			const size_t nchunk = 4096;
-			struct Chunk { std::vector<uint32_t> p, y0, y1; };
-			std::vector<Chunk> part(nchunk);
-			parallel_for(nchunk, nthreads, [&](size_t c) {
+	}
+	// small entries sorted by modulus (prime powers of tiny primes stay tiny)
+	std::sort(small.begin(), small.end(), [](const E& x, const E& y) { return x.p < y.p; });
+	const int nsmall = (int)small.size();
+	// line-sieved large entries: I <= p < line_lim (below 2^20, so that j*R stays far below the float quotient's limits).
+	// Default 2^17 for I <= 2^16 (RTX 4090: 7 % faster at I = 16, 12 % at 15, 24 % at 13; T4: 2 % at 16, 0 at 15); none for
+	// larger I, whose rows have several regions, each of which tests every line prime again (I = 17, 4090: 13 % slower).
+	uint64_t line_lim = line_opt >= 0 ? (uint64_t)line_opt : logI <= 16 ? (1u << 17) : 0;
+	line_lim = std::min<uint64_t>(line_lim, 1u << 20);
+	if (line_lim <= I) line_lim = 0;
+	// The large entries' count is known only once they are built (the roots of each prime on a side of degree >= 2), so
+	// the GPU arrays start at an estimate: the primes in [I, lim] by the logarithmic integral (above the prime count in
+	// this range), 1 % and 100000 more. Each prime has on average one root on an irreducible side; should the entries
+	// still exceed it, the arrays grow.
+	size_t lcap = 0;
+	const uint64_t llo = I, lhi = lim + 1;
+	if (llo < lhi) {
+		const int N = 1 << 16; const double u0 = log((double)llo), u1 = log((double)lhi), h = (u1 - u0) / N;
+		double li = 0;          // integral of dt / ln t = integral of e^u / u du, Simpson
+		for (int t = 0; t <= N; t++) { const double u = u0 + t * h; li += (t == 0 || t == N ? 1 : t & 1 ? 4 : 2) * exp(u) / u; }
+		li *= h / 3;
+		lcap = (size_t)(li * 1.01) + 100000;
+	}
+	if ((size_t)nsmall + lcap >= (1ull << 31)) { fprintf(stderr, "factor base too large (about %zu entries)\n", nsmall + lcap); return 1; }
+	FILE* dumpf = nullptr;
+	if (dumpfb) {           // debug: the factor base as "modulus prime y1 y0" (hits: modulus | y1*a + y0*b)
+		dumpf = fopen(dumpfb, "w"); if (!dumpf) { perror(dumpfb); return 1; }
+		for (const E& e : small) fprintf(dumpf, "%u %u %u %u\n", e.p, e.base, e.y1, e.y0);
+	}
+	DevFB fb; fb.n = 0; fb.nsmall = nsmall; fb.proj = fb.nproj = fb.npart = nullptr; fb.part = nullptr;   // (fb.n: below, when known)
+	// GPU memory that does not shrink with more passes: the factor base (p, y0, y1, logp: 13 bytes per entry; base and the
+	// Barrett constant of the small entries: 8 more each), each lane's R (and the small entries' projective/partial lists)
+	// and the two survivor buffers. A GPU without room for it in all can never run this; then fail instead of retrying (an
+	// allocation that fails later, with the room there in all, means other programs hold the memory: a temporary exit).
+	// Checked for the estimate before the factor base is built and again whenever its arrays grow.
+	auto check_fits = [&](size_t nent) {
+		const double fixed_bytes = 13.0 * nent + 8.0 * nsmall + lanes * (4.0 * nent + 20.0 * nsmall) + 16.0 * std::min<double>(maxout_m * 1048576.0, 4e9);
+		if (fixed_bytes > 0.9 * (double)gpu_total) {
+			fprintf(stderr, "the GPU has %.2f GB; the factor base and survivor buffers alone need %.2f GB (lower -lim or -maxout)\n",
+				gpu_total / 1e9, fixed_bytes / 1e9);
+			gs_boinc_finish(1);
+		}
+	};
+	if (!dumpf) check_fits(nsmall + lcap);
+	fb.ktiny = (int)(std::find_if(small.begin(), small.end(), [&](const E& e) { return e.p >= tiny; }) - small.begin());
+	med = std::max(med, tiny);
+	fb.kmed = (int)(std::find_if(small.begin(), small.end(), [&](const E& e) { return e.p >= med; }) - small.begin());
+	// (base only for the small entries: a large entry is a prime, its own base. R: each lane allocates its own below.
+	// logp: computed on the GPU by k_logp once the special-q, and with them the scale of the logs, are known.)
+	size_t fbcap = dumpf ? 0 : nsmall + lcap;        // entries the GPU arrays hold
+	fb.R = nullptr; fb.p = fb.y0 = fb.y1 = fb.base = fb.minv = nullptr; fb.logp = nullptr;
+	if (!dumpf) {
+		CHECK(cudaMalloc(&fb.p, fbcap * 4)); CHECK(cudaMalloc(&fb.base, (size_t)std::max(nsmall, 1) * 4)); CHECK(cudaMalloc(&fb.y0, fbcap * 4));
+		CHECK(cudaMalloc(&fb.y1, fbcap * 4)); CHECK(cudaMalloc(&fb.logp, fbcap));
+		std::vector<uint32_t> a(nsmall), b(nsmall), c(nsmall), d(nsmall);
+		for (int t = 0; t < nsmall; t++) { a[t] = small[t].p; b[t] = small[t].base; c[t] = small[t].y0; d[t] = small[t].y1; }
+		CHECK(cudaMemcpy(fb.p, a.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
+		CHECK(cudaMemcpy(fb.base, b.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
+		CHECK(cudaMemcpy(fb.y0, c.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
+		CHECK(cudaMemcpy(fb.y1, d.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
+		std::vector<uint32_t> mv(std::max(nsmall, 1));      // Barrett constants (mod_b) of the small entries
+		for (int t = 0; t < nsmall; t++) mv[t] = 0xffffffffu / small[t].p;
+		CHECK(cudaMalloc(&fb.minv, mv.size() * 4)); CHECK(cudaMemcpy(fb.minv, mv.data(), mv.size() * 4, cudaMemcpyHostToDevice));
+	}
+	// the large entries, a batch of chunks at a time: while the host threads build one batch, the main thread copies the
+	// previous one to the GPU. Besides the entries, each chunk counts those below line_lim (the entries are sorted, so
+	// these give nline) and sums 1/p of those at or above it (the bucket-sieved ones: the expected bucket fill). -twopass
+	// keeps the moduli on the host for its chunking.
+	size_t nlg = 0;
+	int nline = 0;
+	double inv_sum = 0;
+	std::vector<uint32_t> fp_tp;                     // -twopass: the large moduli
+	if (!oldbuckets) fp_tp.reserve(lcap);
+	if (llo < lhi) {
+		const size_t nchunk = 4096, batch = std::max<size_t>(32, 4 * (size_t)nthreads);
+		struct Chunk { std::vector<uint32_t> p, y0, y1; int nl = 0; double inv = 0; };
+		std::vector<Chunk> part[2] = {std::vector<Chunk>(batch), std::vector<Chunk>(batch)};
+		// grow the GPU arrays to hold at least `need` entries (copies on the GPU, one array at a time; rare: only if the
+		// estimate was low)
+		auto grow = [&](size_t need) {
+			const size_t nc = std::max(need, fbcap + fbcap / 8);
+			check_fits(nc);
+			auto re = [&](auto*& ptr, size_t elem) {
+				void* np = nullptr; CHECK(cudaMalloc(&np, nc * elem));
+				CHECK(cudaMemcpy(np, ptr, (nsmall + nlg) * elem, cudaMemcpyDeviceToDevice));
+				CHECK(cudaFree(ptr)); ptr = (std::remove_reference_t<decltype(ptr)>)np;
+			};
+			re(fb.p, 4); re(fb.y0, 4); re(fb.y1, 4); re(fb.logp, 1);
+			fprintf(stderr, "factor base: more entries than estimated, GPU arrays grown from %zu to %zu\n", fbcap, nc);
+			fbcap = nc;
+		};
+		auto build = [&](size_t c0, std::vector<Chunk>& P) {       // the chunks c0 .. c0 + batch - 1 into P
+			parallel_for(std::min(batch, nchunk - c0), nthreads, [&](size_t t) {
+				const size_t c = c0 + t;
 				std::vector<uint32_t> ps;
-				seg_primes(lo + (hi - lo) * c / nchunk, lo + (hi - lo) * (c + 1) / nchunk, sieve_primes, ps);
-				Chunk& C = part[c];
+				seg_primes(llo + (lhi - llo) * c / nchunk, llo + (lhi - llo) * (c + 1) / nchunk, sieve_primes, ps);
+				Chunk& C = P[t];
+				C.p.clear(); C.y0.clear(); C.y1.clear();
 				if (!poly_norm) {
 					C.p = ps; C.y0.resize(ps.size()); C.y1.resize(ps.size());
-					for (size_t t = 0; t < ps.size(); t++) { C.y0[t] = (uint32_t)mod_str(g_spoly[0], ps[t]); C.y1[t] = (uint32_t)mod_str(g_spoly[1], ps[t]); }
+					for (size_t u = 0; u < ps.size(); u++) { C.y0[u] = (uint32_t)mod_str(g_spoly[0], ps[u]); C.y1[u] = (uint32_t)mod_str(g_spoly[1], ps[u]); }
 				} else {
 					uint64_t f[MAXD + 1]; std::vector<uint64_t> roots;
 					for (uint32_t p : ps) {
@@ -1076,79 +1182,48 @@ int main(int argc, char** argv)
 						if (f[sdeg] == 0) { C.p.push_back(p); C.y0.push_back(1); C.y1.push_back(0); }   // projective: (-s, 1), s = 0
 					}
 				}
-			});
-			size_t tot = 0; for (const Chunk& C : part) tot += C.p.size();
-			lpv.reserve(tot); ly0.reserve(tot); ly1.reserve(tot);
-			for (Chunk& C : part) {
-				lpv.insert(lpv.end(), C.p.begin(), C.p.end()); ly0.insert(ly0.end(), C.y0.begin(), C.y0.end());
-				ly1.insert(ly1.end(), C.y1.begin(), C.y1.end());
-				std::vector<uint32_t>().swap(C.p); std::vector<uint32_t>().swap(C.y0); std::vector<uint32_t>().swap(C.y1);
+				C.nl = 0; C.inv = 0;
+				for (uint32_t p : C.p) { if (p < line_lim) C.nl++; else C.inv += 1.0 / p; }
+			}, 1);     // one chunk at a time: a batch has only a few per thread
+		};
+		auto take = [&](size_t c0, std::vector<Chunk>& P) {        // the built chunks to the GPU (or the dump file), in order
+			for (size_t t = 0; t < std::min(batch, nchunk - c0); t++) {
+				Chunk& C = P[t];
+				const size_t m = C.p.size();
+				if (dumpf) for (size_t u = 0; u < m; u++) fprintf(dumpf, "%u %u %u %u\n", C.p[u], C.p[u], C.y1[u], C.y0[u]);
+				else if (m) {
+					if (nsmall + nlg + m > fbcap) grow(nsmall + nlg + m);
+					const size_t at = nsmall + nlg;
+					CHECK(cudaMemcpy(fb.p + at, C.p.data(), m * 4, cudaMemcpyHostToDevice));
+					CHECK(cudaMemcpy(fb.y0 + at, C.y0.data(), m * 4, cudaMemcpyHostToDevice));
+					CHECK(cudaMemcpy(fb.y1 + at, C.y1.data(), m * 4, cudaMemcpyHostToDevice));
+				}
+				if (!oldbuckets) fp_tp.insert(fp_tp.end(), C.p.begin(), C.p.end());
+				nlg += m; nline += C.nl; inv_sum += C.inv;
 			}
+		};
+		build(0, part[0]);
+		for (size_t c0 = 0, b = 0; c0 < nchunk; c0 += batch, b ^= 1) {
+			std::thread next;
+			if (c0 + batch < nchunk) next = std::thread(build, c0 + batch, std::ref(part[b ^ 1]));
+			take(c0, part[b]);
+			if (next.joinable()) next.join();
 		}
 	}
-	// small entries sorted by modulus (prime powers of tiny primes stay tiny)
-	std::sort(small.begin(), small.end(), [](const E& x, const E& y) { return x.p < y.p; });
-	const int nsmall = (int)small.size();
-	const size_t nlg = lpv.size();
 	if ((size_t)nsmall + nlg >= (1ull << 31)) { fprintf(stderr, "factor base too large (%zu entries)\n", nsmall + nlg); return 1; }
-	if (dumpfb) {           // debug: the factor base as "modulus prime y1 y0" (hits: modulus | y1*a + y0*b)
-		FILE* d = fopen(dumpfb, "w"); if (!d) { perror(dumpfb); return 1; }
-		for (const E& e : small) fprintf(d, "%u %u %u %u\n", e.p, e.base, e.y1, e.y0);
-		for (size_t t = 0; t < nlg; t++) fprintf(d, "%u %u %u %u\n", lpv[t], lpv[t], ly1[t], ly0[t]);
-		fclose(d);
+	if (dumpf) {
+		fclose(dumpf);
 		fprintf(stderr, "factor base: %zu entries (%d below I) written to %s in %.1f s\n", nsmall + nlg, nsmall, dumpfb,
 			std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
 		return 0;
 	}
-	DevFB fb; fb.n = (int)(nsmall + nlg); fb.nsmall = nsmall; fb.proj = fb.nproj = fb.npart = nullptr; fb.part = nullptr;
-	// GPU memory that does not shrink with more passes: the factor base (p, y0, y1, logp: 13 bytes per entry; base and the
-	// Barrett constant of the small entries: 8 more each), each lane's R (and the small entries' projective/partial lists)
-	// and the two survivor buffers. A GPU without room for it in all can never run this; then fail instead of retrying (an
-	// allocation that fails later, with the room there in all, means other programs hold the memory: a temporary exit).
-	const double fb_bytes = 13.0 * fb.n + 8.0 * nsmall, lane_fb_bytes = 4.0 * fb.n + 20.0 * nsmall;
-	const double fixed_bytes = fb_bytes + lanes * lane_fb_bytes + 16.0 * std::min<double>(maxout_m * 1048576.0, 4e9);
-	if (fixed_bytes > 0.9 * (double)gpu_total) {
-		fprintf(stderr, "the GPU has %.2f GB; the factor base and survivor buffers alone need %.2f GB (lower -lim or -maxout)\n",
-			gpu_total / 1e9, fixed_bytes / 1e9);
-		gs_boinc_finish(1);
-	}
-	fb.ktiny = (int)(std::find_if(small.begin(), small.end(), [&](const E& e) { return e.p >= tiny; }) - small.begin());
-	med = std::max(med, tiny);
-	// line-sieved large entries: I <= p < line_lim (below 2^20, so that j*R stays far below the float quotient's limits).
-	// Default 2^17 for I <= 2^16 (RTX 4090: 7 % faster at I = 16, 12 % at 15, 24 % at 13; T4: 2 % at 16, 0 at 15); none for
-	// larger I, whose rows have several regions, each of which tests every line prime again (I = 17, 4090: 13 % slower).
-	uint64_t line_lim = line_opt >= 0 ? (uint64_t)line_opt : logI <= 16 ? (1u << 17) : 0;
-	line_lim = std::min<uint64_t>(line_lim, 1u << 20);
-	fb.nline = (int)(std::lower_bound(lpv.begin(), lpv.end(), (uint32_t)std::min<uint64_t>(line_lim, 0xffffffffu)) - lpv.begin());
-	if (line_lim <= I) fb.nline = 0;
-	fb.kmed = (int)(std::find_if(small.begin(), small.end(), [&](const E& e) { return e.p >= med; }) - small.begin());
-	// (base only for the small entries: a large entry is a prime, its own base. R: each lane allocates its own below.)
-	CHECK(cudaMalloc(&fb.p, (size_t)fb.n * 4)); CHECK(cudaMalloc(&fb.base, (size_t)std::max(nsmall, 1) * 4)); CHECK(cudaMalloc(&fb.y0, (size_t)fb.n * 4));
-	CHECK(cudaMalloc(&fb.y1, (size_t)fb.n * 4)); CHECK(cudaMalloc(&fb.logp, (size_t)fb.n)); fb.R = nullptr;
-	{   // the small entries, then the large ones behind them
-		std::vector<uint32_t> a(nsmall), b(nsmall), c(nsmall), d(nsmall); std::vector<uint8_t> l(nsmall);
-		for (int t = 0; t < nsmall; t++) { a[t] = small[t].p; b[t] = small[t].base; c[t] = small[t].y0; d[t] = small[t].y1; l[t] = small[t].lg; }
-		CHECK(cudaMemcpy(fb.p, a.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
-		CHECK(cudaMemcpy(fb.base, b.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
-		CHECK(cudaMemcpy(fb.y0, c.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
-		CHECK(cudaMemcpy(fb.y1, d.data(), (size_t)nsmall * 4, cudaMemcpyHostToDevice));
-		CHECK(cudaMemcpy(fb.logp, l.data(), (size_t)nsmall, cudaMemcpyHostToDevice));
-		std::vector<uint32_t> mv(std::max(nsmall, 1));      // Barrett constants (mod_b) of the small entries
-		for (int t = 0; t < nsmall; t++) mv[t] = 0xffffffffu / small[t].p;
-		CHECK(cudaMalloc(&fb.minv, mv.size() * 4)); CHECK(cudaMemcpy(fb.minv, mv.data(), mv.size() * 4, cudaMemcpyHostToDevice));
-		CHECK(cudaMemcpy(fb.p + nsmall, lpv.data(), nlg * 4, cudaMemcpyHostToDevice));
-		CHECK(cudaMemcpy(fb.y0 + nsmall, ly0.data(), nlg * 4, cudaMemcpyHostToDevice));
-		CHECK(cudaMemcpy(fb.y1 + nsmall, ly1.data(), nlg * 4, cudaMemcpyHostToDevice));
-		std::vector<uint8_t> ll(nlg); for (size_t t = 0; t < nlg; t++) ll[t] = lgp(lpv[t]);
-		CHECK(cudaMemcpy(fb.logp + nsmall, ll.data(), nlg, cudaMemcpyHostToDevice));
-	}
-	// fp: the moduli on the host (the bucket chunking and the expected bucket fill below use them)
-	std::vector<uint32_t> fp(fb.n);
-	for (int t = 0; t < nsmall; t++) fp[t] = small[t].p;
-	std::copy(lpv.begin(), lpv.end(), fp.begin() + nsmall);
-	std::vector<uint32_t>().swap(lpv); std::vector<uint32_t>().swap(ly0); std::vector<uint32_t>().swap(ly1);
+	fb.n = (int)(nsmall + nlg);
+	fb.nline = nline;                                // (0 when line_lim is: no entry is below it)
+	// (the arrays hold fbcap entries, up to 1 % more than fb.n, or 1/8 more after growing; R only fb.n)
+	const double fb_bytes = 13.0 * fbcap + 8.0 * nsmall, lane_fb_bytes = 4.0 * fb.n + 20.0 * nsmall;
 	fprintf(stderr, "factor base: %d entries (%d below I = %u), set up in %.1f s\n", fb.n, nsmall, I,
 		std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
+
 
 	// special-q list
 	std::vector<QLattice> qs;
@@ -1160,14 +1235,16 @@ int main(int argc, char** argv)
 			if (sscanf(line, "# Sieving side-%d q=%llu; rho=%llu; a0=%lld; b0=%lld; a1=%lld; b1=%lld; I=%u; J=%u;",
 			           &sqside, &q, &r, &a0, &b0, &a1, &b1, &Ii, &J) == 9) {
 				if (sqside != side) { nother++; continue; }
+				if (!reduce_q_fits(q, P.skew)) { fprintf(stderr, "%s: special-q %llu is too large for skew %g (the lattice reduction would overflow)\n", qfile, q, P.skew); return 1; }
 				if (!qs.empty() && std::any_of(qs.begin(), qs.end(), [&](const QLattice& x) { return x.q == q && x.r == r; })) continue;   // las repeats a q after bucket resizing
 				if (poly_norm) {
 					uint64_t fq[MAXD + 1], v = 0; spoly_mod(q, fq);
-					for (int k = sdeg; k >= 0; k--) v = (uint64_t)(((u128)v * r + fq[k]) % q);
+					for (int k = sdeg; k >= 0; k--) v = gs_muladdmod(v, r, fq[k], q);
 					if (v != 0) { fprintf(stderr, "%s: rho=%llu is not a root modulo q=%llu of side %d\n", qfile, r, q, side); return 1; }
 				}
 				qs.push_back({q, r, a0, b0, a1, b1, J});
 				QLattice M = reduce_q(q, poly_norm ? r : lin_root(q), P.skew, logI);   // compare with our own reduction
+				qs.back().lmax = sq_lmax(qs.back(), logI);       // with las' basis and J, which are the ones sieved
 				bool same = M.r == r && M.J == J && ((M.a0 == a0 && M.b0 == b0) || (M.a0 == -a0 && M.b0 == -b0))
 				            && ((M.a1 == a1 && M.b1 == b1) || (M.a1 == -a1 && M.b1 == -b1));
 				if (!same) { nbasis_diff++; if (verbose) fprintf(stderr, "q=%llu: las basis (%lld,%lld) (%lld,%lld) J=%u, ours (%lld,%lld) (%lld,%lld) J=%u\n",
@@ -1192,10 +1269,17 @@ int main(int argc, char** argv)
 				const size_t n = sample ? std::min<size_t>(primes.size() - done, 4096) : primes.size() - done;
 				std::vector<std::vector<uint64_t>> rr(n);
 				parallel_for(n, nthreads, [&](size_t t) { rr[t] = spoly_roots(primes[done + t]); });
-				for (size_t t = 0; t < n && (!sample || (long)qr.size() < nrandom); t++) for (uint64_t r : rr[t]) qr.push_back({primes[done + t], r});
+				for (size_t t = 0; t < n && (!sample || (long)qr.size() < nrandom); t++)
+					for (uint64_t r : rr[t]) if (keep_root(sym, primes[done + t], r)) qr.push_back({primes[done + t], r});
 				done += n;
 			}
 			std::sort(qr.begin(), qr.end());
+		}
+		uint64_t qmax = 0; for (const auto& x : qr) qmax = std::max(qmax, x.first);
+		if (!reduce_q_fits(qmax, P.skew)) {
+			fprintf(stderr, "special-q up to %llu are too large for skew %g (the lattice reduction would overflow): use a larger skew\n",
+			        (unsigned long long)qmax, P.skew);
+			return 1;
 		}
 		qs.resize(qr.size());
 		std::atomic<long> basis_diff{0};
@@ -1210,14 +1294,32 @@ int main(int argc, char** argv)
 		if (basis_diff) { fprintf(stderr, "internal error: the basis of %ld special-q depends on I\n", (long)basis_diff); return 1; }
 	}
 	fprintf(stderr, "%zu special-q\n", qs.size());
+	// The sieve adds logs into bytes with 32-bit atomics (add_log): a sum above 255 would wrap and carry into the next
+	// point. A point's sum is about log2|F/q| at most (rounded logs, prime powers), so if the largest |F/q| of the region
+	// comes near 2^255, all logs and thresholds are scaled by lscale (as las' scale): 245 / its log2. Then the logs.
+	double lscale = 1;
+	{
+		double ml = 0; for (const QLattice& Q : qs) ml = std::max(ml, Q.lmax);
+		if (ml > 245 && !noscale) {
+			lscale = 245 / ml;
+			fprintf(stderr, "values up to 2^%.1f: logs scaled by %.4f so that the sieve sums stay below 256\n", ml, lscale);
+		}
+		k_logp<<<(fb.n + 255) / 256, 256>>>(fb.base, fb.p, fb.logp, nsmall, fb.n, lscale);
+		CHECK(cudaGetLastError()); CHECK(cudaDeviceSynchronize());
+	}
 
 	// chunks of large primes with equal expected hits (about I*J/p each), for k_buckets2
 	const int nchunks = 320;
 	std::vector<int> hchunk; {
 		const int kb = nsmall + fb.nline;     // the first bucket-sieved entry
-		double total = 0; for (int k = kb; k < fb.n; k++) total += 1.0 / fp[k];
-		double acc = 0; hchunk.push_back(kb);
-		for (int k = kb; k < fb.n; k++) { acc += 1.0 / fp[k]; if (acc >= total * hchunk.size() / nchunks && (int)hchunk.size() < nchunks) hchunk.push_back(k + 1); }
+		hchunk.push_back(kb);
+		if (!oldbuckets) {
+			auto fpk = [&](int k) { return fp_tp[k - nsmall]; };
+			double total = 0; for (int k = kb; k < fb.n; k++) total += 1.0 / fpk(k);
+			double acc = 0;
+			for (int k = kb; k < fb.n; k++) { acc += 1.0 / fpk(k); if (acc >= total * hchunk.size() / nchunks && (int)hchunk.size() < nchunks) hchunk.push_back(k + 1); }
+			std::vector<uint32_t>().swap(fp_tp);
+		}
 		hchunk.push_back(fb.n);
 	}
 	int* dchunk; CHECK(cudaMalloc(&dchunk, hchunk.size() * sizeof(int)));
@@ -1234,7 +1336,6 @@ int main(int argc, char** argv)
 	// its own rows only; the large primes' walks continue from one pass to the next (k_buckets, st: 8 bytes per large entry).
 	const uint32_t Jmax = I >> 1;
 	const int nlarge = fb.n - fb.nsmall;
-	double inv_sum = 0; for (int k = nsmall + fb.nline; k < fb.n; k++) inv_sum += 1.0 / fp[k];
 	const double expect = RS * inv_sum;
 	const uint32_t cap = ((uint32_t)(1.3 * expect + 10 * sqrt(expect)) + 255) & ~255u;
 	const unsigned int maxout = (unsigned int)std::min<double>(maxout_m * 1048576.0, 4e9);
@@ -1333,6 +1434,7 @@ int main(int argc, char** argv)
 		rblocks > 0 ? (std::to_string(nsm * rblocks) + " x 512, " + std::to_string(rsmem) + " bytes shared each").c_str()
 		            : "one block per region");
 
+	const SkipC skc = make_skip(skip_level, I);
 	auto enqueue = [&](size_t k) {
 		const QLattice& Q = qs[k]; Lane& L = lane[k % lanes]; Slot& s = slot[k & 1];
 		if (k >= (size_t)lanes) CHECK(cudaStreamWaitEvent(sb, L.rows_done, 0));   // rows of the lane's previous special-q done
@@ -1372,17 +1474,17 @@ int main(int argc, char** argv)
 				const auto kb = Q.Jin ? (skip ? k_buckets<true, true> : k_buckets<true, false>)
 				                      : (skip ? k_buckets<false, true> : k_buckets<false, false>);
 				kb<<<bgrid, 128, 0, sb>>>(L.fb, logI, logR, jlo, jlo + jn, L.st, t > 0, L.bucket, L.count, cap, s.dropped,
-				                          Q.Jin, xin_lo, xin_hi);
+				                          Q.Jin, xin_lo, xin_hi, skc);
 			} else k_buckets2<<<(int)hchunk.size() - 1, 1024, Q.J * 4, sb>>>(L.fb, logI, Q.J, dchunk, L.bucket, L.count, cap, s.dropped,
-			                                                               Q.Jin, xin_lo, xin_hi);
+			                                                               Q.Jin, xin_lo, xin_hi, skc);
 			CHECK(cudaEventRecord(s.pe[4 * t + 1], sb));
 			CHECK(cudaStreamWaitEvent(sr, s.pe[4 * t + 1], 0));
 			CHECK(cudaEventRecord(s.pe[4 * t + 2], sr));
 			const unsigned int nr = jn * rpr - (jlo ? 0 : rpr), rgrid = rblocks > 0 ? std::min<unsigned int>(nsm * rblocks, nr) : nr;
 			if (nr > 0)
-				rows_kernel<<<rgrid, 512, rsmem, sr>>>(L.fb, logI, logR, jlo, jn, L.bucket, L.count, cap, Q.a0, Q.b0, Q.a1, Q.b1, alpha, beta,
-				                              np, (float)e, (float)(mfb + slack), dummy, dc1, dc0, (float)dummy_bits, s.dout, s.dn, maxout,
-				                              Q.Jin, xin_lo, xin_hi);
+				rows_kernel<<<rgrid, 512, rsmem, sr>>>(L.fb, logI, logR, jlo, jn, L.bucket, L.count, cap, Q.a0, Q.b0, Q.a1, Q.b1,
+				                              alpha, beta, np, (float)e, (float)(mfb + slack), (float)lscale, dummy, dc1, dc0, (float)dummy_bits,
+				                              s.dout, s.dn, maxout, Q.Jin, xin_lo, xin_hi, skip_level >= 1);
 			CHECK(cudaGetLastError());
 			CHECK(cudaEventRecord(s.pe[4 * t + 3], sr));
 			CHECK(cudaEventRecord(L.rows_done, sr));
@@ -1424,7 +1526,8 @@ int main(int argc, char** argv)
 			const int64_t i = hout[t].i, j = hout[t].j;
 			int64_t a = i * Q.a0 + j * Q.a1, b = i * Q.b0 + j * Q.b1;
 			if (b < 0) { a = -a; b = -b; }
-			if (b >= (1ll << 32)) { total_bigb++; continue; }
+			// symmetric side: the pair's canonical form, which is what is written (with -compact, gsc2ab makes it from the key)
+			if (sym ? !absym::canon(sym, a, b) : b >= (1ll << 32)) { total_bigb++; continue; }
 			if (a % q == 0 && b % q == 0) continue;
 			written++;
 			if (compact) { keys.push_back(((uint64_t)j << logI) | (uint64_t)(i + (I >> 1))); continue; }
@@ -1442,10 +1545,12 @@ int main(int argc, char** argv)
 			const bool dummy_ok = !dummy || log2(fabs((double)dc1 * (double)a + (double)dc0 * (double)b) + 1) < dummy_bits;
 			long double F = 0, pa = 1;
 			for (int t = 0; t <= sdeg; t++) { long double pb = 1; for (int u = t; u < sdeg; u++) pb *= (long double)b; F += sc[t] * pa * pb; pa *= (long double)a; }
-			const bool sieved_ok = F != 0 && (double)*s.hrow0 >= (double)log2l(fabsl(F) / (long double)Q.q) - (double)(mfb + slack);
-			if (b > 0 && b < (1ll << 32) && g == 1 && dummy_ok && sieved_ok) {
+			const bool sieved_ok = F != 0 && (double)*s.hrow0 >= ((double)log2l(fabsl(F) / (long double)Q.q) - (double)(mfb + slack)) * lscale;
+			int64_t ca = a, cb = b;     // its canonical form on a symmetric side
+			const bool b_ok = b > 0 && (sym ? absym::canon(sym, ca, cb) : b < (1ll << 32));
+			if (b_ok && g == 1 && dummy_ok && sieved_ok) {
 				if (compact) keys.push_back((uint64_t)(1 + (I >> 1)));    // (i,j) = (1,0)
-				else { uint32_t b32 = (uint32_t)b; memcpy(w, &a, 8); memcpy(w + 8, &b32, 4); w += 12; }
+				else { uint32_t b32 = (uint32_t)cb; memcpy(w, &ca, 8); memcpy(w + 8, &b32, 4); w += 12; }
 				written++;
 			}
 		}
@@ -1478,6 +1583,8 @@ int main(int argc, char** argv)
 		const double pv[] = {(double)side, (double)logI, (double)logIin, (double)lim, (double)mfb, slack, (double)q0, (double)q1, (double)nrandom,
 		                     dummy_bits, (double)maxout, (double)tiny, (double)qs.size(), (double)compact};
 		mix(pv, sizeof pv);
+		if (lscale != 1) mix(&lscale, sizeof lscale);    // (so unscaled runs keep the checkpoints of earlier versions)
+		if (sym) mix(&sym, sizeof sym);                  // (likewise: a checkpoint of all roots is not one of fewer)
 	}
 	size_t k0 = 0;
 	if (ckptf && resume) {
@@ -1486,13 +1593,13 @@ int main(int argc, char** argv)
 			unsigned long long h = 0, kk = 0, off = 0, to = 0, td = 0, po = 0, tt = 0, tb = 0;
 			const int got = fscanf(c, "gpusieve-ckpt 1 %llx %llu %llu %llu %llu %llu %llu %llu", &h, &kk, &off, &to, &td, &po, &tt, &tb);
 			fclose(c);
-			struct stat st;
+			uint64_t outsize = 0;
 			if (got != 8 || h != phash || kk > qs.size()) fprintf(stderr, "checkpoint %s: not for this run, starting over\n", ckptf);
-			else if (stat(outf, &st) != 0 || (unsigned long long)st.st_size < off)
+			else if (!gs_file_size(outf, outsize) || outsize < off)
 				fprintf(stderr, "checkpoint %s: the output %s is shorter than recorded, starting over\n", ckptf, outf);
 			else {
 				out = fopen(outf, "r+b");
-				if (!out || ftruncate(fileno(out), (off_t)off) != 0 || fseeko(out, (off_t)off, SEEK_SET) != 0) {
+				if (!out || gs_ftruncate(out, (int64_t)off) != 0 || gs_fseek(out, (int64_t)off) != 0) {
 					fprintf(stderr, "cannot resume %s\n", outf); gs_boinc_finish(1);
 				}
 				k0 = kk; total_out = to; total_drop = td; positions = po; total_trunc = tt; total_bigb = tb;
@@ -1504,13 +1611,18 @@ int main(int argc, char** argv)
 		out = fopen(outf, "wb");
 		if (!out) { fprintf(stderr, "cannot write %s\n", outf); gs_boinc_finish(1); }
 		// header: version 1, the side whose factors NFS_factory rebuilds (the other side; NFS_factory checks the sieved one)
-		uint32_t header[4] = {0, 1, (uint32_t)(1 - side), 0}; memcpy(header, "NFAB", 4);
-		if (compact) { memcpy(header, "GSC1", 4); header[3] = (uint32_t)logI; }     // see gsc.h
+		// and the flags: a symmetric side's canonical pairs in bits 1-2 (absym.h)
+		uint32_t header[4] = {0, 1, (uint32_t)(1 - side), absym::to_flags(sym)}; memcpy(header, "NFAB", 4);
+		if (compact) {     // see gsc.h: version 2 with the symmetry in bits 8-9 of the logI word (version 1 without)
+			memcpy(header, "GSC1", 4);
+			header[1] = sym ? 2 : 1;
+			header[3] = (uint32_t)logI | (sym << 8);
+		}
 		fwrite(header, sizeof header, 1, out);
 	}
 	// flush the output to the disk (fsync fails with EINVAL on /dev/null and pipes: nothing to sync there)
 	auto sync_out = [&]() {
-		if (fflush(out) != 0 || (fsync(fileno(out)) != 0 && errno != EINVAL && errno != EROFS)) {
+		if (fflush(out) != 0 || (gs_fsync(out) != 0 && errno != EINVAL && errno != EROFS)) {
 			fprintf(stderr, "cannot write %s: %s\n", outf, strerror(errno)); gs_boinc_finish(1);
 		}
 	};
@@ -1519,17 +1631,17 @@ int main(int argc, char** argv)
 	auto write_ckpt = [&](size_t knext) {
 		if (!ckptf) return;
 		sync_out();
-		const unsigned long long off = (unsigned long long)ftello(out);
+		const unsigned long long off = (unsigned long long)gs_ftell(out);
 		const std::string tmp = std::string(ckptf) + ".tmp";
 		bool ok = false;
 		if (FILE* c = fopen(tmp.c_str(), "w")) {
 			ok = fprintf(c, "gpusieve-ckpt 1 %llx %llu %llu %llu %llu %llu %llu %llu\n", (unsigned long long)phash,
 			             (unsigned long long)knext, off, total_out, total_drop, positions, total_trunc, total_bigb) > 0;
 			ok = fflush(c) == 0 && ok;
-			ok = fsync(fileno(c)) == 0 && ok;
+			ok = gs_fsync(c) == 0 && ok;
 			ok = fclose(c) == 0 && ok;
 		}
-		if (!ok || rename(tmp.c_str(), ckptf) != 0) {
+		if (!ok || gs_replace_file(tmp.c_str(), ckptf) != 0) {
 			fprintf(stderr, "cannot write the checkpoint %s (%s); keeping the previous one\n", ckptf, strerror(errno));
 			remove(tmp.c_str());
 		}
@@ -1563,8 +1675,10 @@ int main(int argc, char** argv)
 		"(transform %.2f, buckets %.2f, rows %.2f ms; host waited %.1f ms), %.3g positions/s\n", qs.size(), (double)positions,
 		total_out, total_drop, sec, 1000 * sec / ndone, t_tr / ndone, t_bk / ndone, t_rows / ndone,
 		1000 * t_wait / ndone, (positions - positions0) / sec);
-	if (total_bigb) fprintf(stderr, "WARNING: %llu survivors with b >= 2^32 were left out (b has 32 bits in .ab files): use smaller special-q or I\n",
-		total_bigb);
+	if (total_bigb) fprintf(stderr, "WARNING: %llu survivors with b >= 2^32%s were left out (b has 32 bits in .ab files): use smaller special-q or I\n",
+		total_bigb, sym ? " in their canonical form" : "");
+	if (sym) fprintf(stderr, "the output holds one pair per orbit of the %s symmetry, in canonical form: expand it with abexpand for NFS_factory\n",
+		absym::name(sym));
 	if (total_trunc) fprintf(stderr, "WARNING: %llu special-q had more than %u survivors (-maxout %g); the rest of their survivors were lost\n",
 		total_trunc, maxout, maxout_m);
 	gs_boinc_finish(0);

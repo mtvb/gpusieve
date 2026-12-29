@@ -23,8 +23,8 @@ finds the same relations as las.
 ## Build
 
 ```
-make            gpusieve, absort, absplit, ab2keys and gsc2ab
-make tools      only absort, absplit, ab2keys and gsc2ab (no CUDA needed)
+make            gpusieve, absort, absplit, ab2keys, gsc2ab, abexpand and abhash
+make tools      only absort, absplit, ab2keys, gsc2ab, abexpand and abhash (no CUDA needed)
 ```
 
 | Setting | Meaning |
@@ -109,6 +109,59 @@ absort -side 0 -o new.ab part3.txt part4.txt ...
 absort -merge -o store2.ab store.ab new.ab
 ```
 
+When there is no room for a merged copy, keep the store as it is and write only the pairs it does not have yet, as a second
+file to read after it (NFS_factory reads a list of `.ab` files in order). `-exclude` reads the store, which may be streamed
+from its `.xz`, alongside the new pairs and leaves out those it holds:
+
+```
+xz -dc store.ab.xz | absort -merge -exclude - -o add.ab new1.ab new2.ab ...
+```
+
+Inputs that are pipes (`-` on stdin, or FIFOs made with `mkfifo` and fed by `xz -dc`) are read ahead by a thread each,
+into a 32 MB buffer, so several decoders run at once; without that, merging twelve FIFO inputs ran at the speed of a
+single xz -dc, because the merge waited on one pipe at a time while the kernel's small pipe buffers held the others.
+
+absort stops reading the exclude file after the last new pair, so xz can then end on SIGPIPE (exit status 141); any other
+nonzero status from xz means the store was not read whole, and absort itself stops with an error when the exclude file
+ends in a partial pair.
+
+**Store order.** A run that stops at a relation target reads a store from its start, so the start should hold the pairs
+with the smallest norms. By default absort sorts by (a, b), which for a store with negative a begins at a ≈ −2^32, the
+largest pairs. With `-order shell` it sorts by the size class of max(|a|, b) first (four classes per power of 2), then by
+(a, b), and marks the header (flags bit 4). This is the default for every store without the even symmetry: algebraic
+(side 1) since 2026-12-12, when it cut a C107's matrix on a Φ15 store from 19.4M to 1.55M, and rational (side 0) since
+2026-12-28, since what varies between the targets of a rational store is the algebraic side, whose norm grows with
+max(|a|, b)^d. Even and both stores (a ≥ 0 only) stay in (a, b) order. NFS_factory reads a store in file order and does
+not look at the order flag, so either order works for it. `absort -merge` keeps its inputs' order and refuses to mix
+orders, so new pairs for an older (a, b) store must be sorted with `-order ab`; `absort -merge -order shell -o new.ab
+old.ab` converts a store.
+
+**Split stores.** `-order shell` stages the whole output in temporary files, which a merge of several terabytes of
+stores cannot afford. `-split DIR` (instead of `-o`) writes the shell-ordered store as compressed files per shell with
+no temporary files the size of the output:
+
+```
+xz -dc s1.ab.xz > f1 &  xz -dc s2.ab.xz > f2 &  ...        (FIFOs, or any sorted .ab files)
+absort -merge -split DIR -threads 40 -tmp /scratch f1 f2 ...
+```
+
+Each shell's pairs go to plain parts of `-part` pairs (default 100M, 1.2 GB) in `-tmp` (default DIR), and `-threads`
+compressors (`-compress`, default xz with the store options) turn each finished part into `DIR/shell_NNN_pKKKK.xz`
+and delete the plain one, so DIR holds the compressed result and at most about twice `-threads` plain parts wait in
+`-tmp`. The compressors work on finished parts rather than one per live shell because in (a, b) order most pairs of a
+large store fall into one or two shells at a time. `DIR/header.ab.xz` is the 16-byte header, so
+
+```
+cat DIR/header.ab.xz DIR/shell_*.xz > store.ab.xz
+```
+
+is the whole store (xz decompresses concatenated streams as one), and the header plus any run of consecutive files is
+a valid store of its first pairs: the chunks of a store that is read from its start. `DIR/shells.txt` lists every file
+with its pairs and bytes, every shell with its pairs and the abhash fingerprint of them (so `cat header.ab.xz
+shell_012_*.xz | xz -dc | abhash` checks a shell's files), and a total line. A shell is finished as soon as the merged
+pairs have passed it, so a run that stops keeps its finished shells: run the same command into the same DIR again and
+it skips them. `-compress none` keeps the parts plain (`.pairs`), and `-part 0` then writes one file per shell.
+
 **Survivors of gpusieve up to f764f7a** contain the lattice basis vector (a0, b0) of each special-q without a smoothness
 test (later versions test it like every other point). On a sieved side such as x - m with a large m its value is about
 m·b0, almost never smooth. Such a pair is small, so for a deg-4 SNFS number it is smooth on the algebraic side: every
@@ -121,6 +174,8 @@ NFS_factory_gpu storecheck.poly small.ab small.k
 absort -side 0 -o store.ab small.k large.ab
 ```
 
+(For a symmetric store, see [Symmetric polynomials](#symmetric-polynomials): give absort `-sym` when its inputs are text.)
+
 ### 5. Use the store for a number
 
 `number.poly` holds the number's own polynomial pair: its algebraic side, and the shared rational side. Add
@@ -130,6 +185,10 @@ absort -side 0 -o store.ab small.k large.ab
 NFS_factory_gpu number.poly store.ab rels.txt
 ```
 
+A symmetric store (see [Symmetric polynomials](#symmetric-polynomials)) goes through abexpand first:
+`abexpand store.ab | NFS_factory_gpu number.poly - rels.txt`. An NFS_factory without a check of the header flags reads
+it without complaint and finds only a half or a quarter of the relations.
+
 ### 6. Share the store
 
 Sorted by absort, an `.ab` file compresses best with xz's delta filter (about 28 bits per pair), and stays a plain `.ab`
@@ -138,6 +197,7 @@ file when unpacked:
 ```
 xz -T0 -k --block-size=128MiB --delta=dist=12 --lzma2=preset=6,lc=1,lp=2,pb=2 store.ab
 xz -T0 -dc store.ab.xz | NFS_factory_gpu number.poly - rels.txt
+xz -T0 -dc store.ab.xz | abexpand | NFS_factory_gpu number.poly - rels.txt       (a symmetric store)
 ```
 
 ### Algebraic store
@@ -146,6 +206,48 @@ For a shared algebraic side, `sieve.poly` holds the shared polynomial (`c0` ... 
 rational side `Y1: 2`, `Y0: -1`, with `n` the resultant `|2^d * f(1/2)|`. Sieve with `-side 1` and
 `-lim 2^lpba`. `check.poly` has `side: 1` and the bounds of the algebraic side. Build the store with `absort -side 1`.
 Each number's poly file then holds the shared polynomial and the number's own `Y0`, `Y1`, with `side: 0`.
+
+### Symmetric polynomials
+
+When the sieved side's polynomial is even (every odd coefficient 0, as `x^8 + 1`) or reciprocal (`c_k = c_(d-k)` for every
+k, or `c_k = -c_(d-k)` for every k, with `skew: 1`), the pairs of one special-q root map onto those of another: `(a,b)` to
+`(-a,b)` from root r to -r, and `(a,b)` to `(b,a)` from r to 1/r. gpusieve sees this in `sieve.poly` by itself, sieves only
+the special-q roots that are the least of their orbit `{r, -r, 1/r, -1/r}` (half the work, or a quarter for both), and
+writes each pair in a canonical form: `(|a|, b)` for even, `(a, b)` with `|a| >= b` for reciprocal, `(max(|a|,b), min(|a|,b))`
+for both. The `.ab` header names the symmetry (bits 1-2 of its flags; `.gsc` files are of version 2). absort keeps the
+canonical form, so each orbit is stored once, and `abexpand` writes every pair of each orbit for NFS_factory:
+
+```
+xz -T0 -dc store.ab.xz | abexpand | NFS_factory_gpu number.poly - rels.txt
+```
+
+NFS_factory as released ignores the header's flags, and would read the canonical pairs alone (half or a quarter of the
+relations) with no error: the symmetry bits are *incompatible* bits in the sense of [The flags word](#the-flags-word),
+and the branch `symmetric-store-guard` of [gchilders/NFS_factory](https://github.com/gchilders/NFS_factory) makes it
+refuse such a file (a check in `read_batch_from_ab_file`). NFS_factory's text output (`format: keys`) carries no flags,
+so when a symmetric survivor file is checked and the smooth pairs sorted again, name the symmetry:
+`absort -side 1 -sym both -o store.ab c.txt`.
+
+The sieve region of a special-q is not exactly the image of its partners' regions (J also depends on the dummy side's
+values, such as 2a - b, which have no symmetry), so a symmetric run finds a slightly different set of orbits than a full
+one: in tests up to 0.9% of the orbits differ each way, for a net change of -0.2% to +0.02% of the pairs.
+
+A scaled reciprocal is found too: `c_(d-j) k^(d-j) c_d = c_0 c_j` for every j with k a prime up to 255, so that
+`F(kb, a) = (c_0/c_d) F(a, b)`, as `x^8 + 16` (k = 2) or `x^8 + 81` (k = 3), when `sieve.poly` has `skew:` sqrt(k) (to 0.1%).
+The map is `(a,b)` to `(kb, a)` if k does not divide a, else to `(b, a/k)`, and takes the root r to k/r; the norm changes by a
+power of k only. Orbits are `{r, -r, k/r, -k/r}` as before, the canonical pair is the member whose a k does not divide (then
+`|a|` if the side is also even), and the symmetry is named `recip:k` or `both:k` (`absort -sym both:2`). The `.ab` header
+holds k in bits 8-15 of the flags and a `.gsc` file in bits 16-23 of its logI word; gsc2ab and abexpand before this
+version must not be used on such files (the old gsc2ab refuses them, the old abexpand would expand them as k = 1).
+Unlike k = 1 the map scales the skewed plane by sqrt(k), so the image of a special-q's region is not its partner's: on
+`x^8 + 16` at I 16 (T4 test, q 5M and 300M) the symmetric run sieved a quarter of the special-q and found 87% of the full
+run's orbits and none it lacks, while the expanded pairs (about 92% in common) came to the same number as the full run's
+(18.04M against 18.05M), the images of the orbits it found standing in for the orbits it missed.
+
+`-nosym` sieves every root and writes every pair as before. Symmetry is not used with `-qfile` or a checked dummy side
+(a store of a shared side wants `-dummybits 0`). Under BOINC, a symmetric work unit gives a `.gsc` of version 2, which
+gsc2ab before this version rejects (exit status 2, so the validator marks the result invalid): update gsc2ab on the server
+before sending symmetric work to clients of this version, or give those work units `-nosym`.
 
 ### Which side the header names
 
@@ -224,6 +326,8 @@ counts as a large prime there. Then use a lim of at least the largest special-q 
 | `-ckpt FILE` | write a checkpoint to FILE (every `-ckpt-interval` seconds, default 60) | |
 | `-resume` | continue from the checkpoint of an interrupted run with the same poly file and parameters | |
 | `-device N` | the CUDA device (under BOINC the client's assignment wins) | 0 |
+| `-skip L` | leave out the points whose i and j have a common factor, which are never written: no bucket entries where 2 (`L` 1), also 3 (2), also 5 or 7 (3) divides both, and in the even rows only the odd columns are sieved. The output is the same at every level; 0 sieves every point (see [Speed](#speed)) | 3 |
+| `-noscale` | do not scale the logs when the sieved values reach `2^245` (see [Large values](#large-values)) | |
 
 Tuning options, rarely needed: `-tiny P` (primes below P are sieved by all threads of a region, default 64), `-med M`
 (primes from P to M are sieved by one warp each, default 2048), `-line L` (primes from I to L, at most 2^20, are
@@ -258,6 +362,34 @@ Besides one pass' buckets, the GPU holds the factor base (25 bytes per entry wit
 at lim `2^28` on a rational side, 2.6 GB at lim `2^31`, 5.1 GB at lim `2^32`) and two output buffers (16 MB per `-maxout`
 unit, 256 MB by default). So `-I 18` at lim `2^32` (32-bit large primes) needs 6 to 7 GB and runs on 8 GB GPUs.
 At startup gpusieve prints the number of passes and the memory it needs, and stops if the GPU does not have it.
+
+## Speed
+
+Sieving a point costs mostly its bucket entries: an atomic and a scattered store in the GPU's L2 cache for each hit of a
+large prime. A quarter of all points have i and j both even, 1/12 more have 3 dividing both, and about 4 % more 5 or 7.
+Such a point is never written (its (a,b) is not coprime), so gpusieve writes no bucket entries there, and in the even
+rows sieves only the odd columns (`-skip 3`, the idea of cuda-sieve's `--sieve-skip`). On a T4, with the same output:
+
+| side | `-I` | `-lim` | `-skip 0` | `-skip 3` |
+|---|---|---|---|---|
+| x - 10^53 | 16 | `2^28` | 320 ms per q | 228 ms (-29 %) |
+| x^7 - 30 | 15 | `2^27` | 73 ms | 51 ms (-30 %) |
+| x^7 - 30 | 17 | `2^27` | 1209 ms | 833 ms (-31 %) |
+
+## Large values
+
+The sieve adds the logs of a point's primes into one byte, so a sum of 256 or more would wrap (and carry into the next
+point). A point's sum is at most about log2 of its value, so when the largest value |F(a,b)/q| of the region reaches
+`2^245` (a high degree, a large `-I` or large coefficients; not the stores above, whose values stay below `2^220`),
+gpusieve scales all logs and thresholds by 245 / log2 of that value, as las does, and says so at startup. On
+x - 10^80 at `-I 16` (values up to `2^268`), that found 1072 smooth pairs in 2100 special-q against 814 unscaled (223 of them only unscaled and 481 only scaled: at the new scale the logs round differently, which moves points
+near the threshold across it in both directions).
+
+## Host memory
+
+The large primes of the factor base are built a batch at a time on the host and copied to the GPU while the next is built,
+so the host needs about 280 MB at lim `2^32` (it took 4.3 GB at startup, and 1 GB while sieving, before). Besides that
+come the output buffer (8 bytes per `-maxout` survivor, 128 MB by default) and absort's and NFS_factory's own needs.
 
 ## Compact output
 
@@ -301,7 +433,14 @@ GLIBC_2.17 symbols), for compute capabilities 5.0 to 12.0 with PTX for 8.0 (Rock
 make gpusieve HAVE_BOINC=1 BOINC_DIR=/path/to/boinc CUDA_ARCH="50 52 60 61 70 75 80 86 89 90 100 120" CUDA_PTX=80
 ```
 
-libstdc++, libgcc and the CUDA runtime are linked statically. Under a BOINC client gpusieve
+libstdc++, libgcc and the CUDA runtime are linked statically.
+
+On Windows, `build-windows.bat` builds `gpusieve.exe` with MSVC and the CUDA Toolkit (from an x64 Native Tools Command
+Prompt), against a BOINC tree whose `win_build` solution has been built (x64 Release; set `BOINC`). MSVC has no
+`__int128`, so `gs_port.h` uses portable 128-bit code there; `make NVCC="nvcc -DGS_NO_INT128"` builds the same code on
+Linux, whose output is identical.
+
+Under a BOINC client gpusieve
 
 - takes its GPU from `init_data.xml` (`gpu_device_num`), else `--device N`;
 - resolves the logical names of `-poly`, `-out` and `-qfile`;
@@ -318,14 +457,41 @@ A 16-byte header (`"NFAB"`, then version 1, side and flags as 32-bit integers), 
 and `b` as a 32-bit integer, little-endian. This is NFS_factory's format of only a and b. gpusieve writes the survivors
 of each special-q before the next, in ascending order of special-q, and does not remove duplicates between special-q.
 
+### The flags word
+
+NFS_factory defines bit 0 of the flags and reads nothing else, and a reader that does the same stays correct as long as
+no bit it ignores changes what the pairs are. The bits are therefore of two kinds (`absym.h`):
+
+| Bits | Kind | Meaning |
+|---|---|---|
+| 0 | informational | The pairs were validated when the file was made (NFS_factory's `RelationsToBinaryFormat`). |
+| 1-2 | incompatible | The symmetry of a store of one pair per orbit: bit 1 even, bit 2 reciprocal, both for both ([Symmetric polynomials](#symmetric-polynomials)). |
+| 3, 5-7 | informational | Free. |
+| 4 | informational | Shell order: the pairs are sorted by (shell(a, b), a, b), smallest max(|a|, b) first, instead of by (a, b) (Store order under [Sort into a store](#4-sort-into-a-store)). |
+| 8-15 | incompatible | The scale k of a scaled reciprocal symmetry (0: k = 1), a prime, and only with bit 2. |
+| 16-31 | incompatible | Free. |
+
+- An **informational** bit tells a reader something it may use, and may ignore: the pairs are the same pairs either way.
+- An **incompatible** bit changes what the pairs are, so a reader that does not know it must refuse the file instead
+  of reading it as it is. A symmetric store read as a plain one gives a half or a quarter of the relations, with no
+  error to show for it; that is what the rule is for.
+
+The tools here keep to it: absort, absplit, ab2keys, abhash and abexpand refuse a file whose flags have an incompatible
+bit they do not know (`absym::readable`), and ignore the informational bits they do not use. A new informational bit
+takes the next free one of 3 and 5-7, a new incompatible bit the next free one from 16. NFS_factory as released reads
+every file; the branch `symmetric-store-guard` of [gchilders/NFS_factory](https://github.com/gchilders/NFS_factory)
+makes it refuse the symmetry bits, and a generic refusal of unknown incompatible bits is the change to propose there once
+this layout is agreed.
+
 ## Tools
 
 | Tool | Purpose |
 |---|---|
-| `absort [-side S] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in ...` | Sorts `.ab` files and text files of `a,b` lines by (a, b), removes duplicates, and writes one `.ab` file (`-o -` for standard output). Needs 16 bytes of memory per pair, and uses at most 90% of the available memory (or `-mem GB`). If it needs more, it sorts in batches and merges them through temporary files of 8 bytes per pair in `-tmp DIR` (default: the output's folder). |
-| `absort -merge [-side S] -o out.ab sorted.ab ...` | Merges `.ab` files that are already sorted (as absort writes them) in one pass, with 3 MB of memory per input, and removes duplicates (`-` reads one input from standard input). The output must not be an input. |
-| `absplit [-b B] [-side S] [-small s.ab] [-large l.ab] in.ab ...` | Splits `.ab` files by b, streaming: pairs with b < B (default 2^20) to `-small`, the others to `-large`, in input order (`-` reads standard input). `-side` sets the outputs' header side. |
+| `absort [-side S] [-sym none\|even\|recip\|both] [-threads N] [-mem GB] [-tmp DIR] -o out.ab in ...` | Sorts `.ab` files and text files of `a,b` lines by (a, b), removes duplicates, and writes one `.ab` file (`-o -` for standard output). Needs 16 bytes of memory per pair, and uses at most 90% of the available memory (or `-mem GB`). If it needs more, it sorts in batches and merges them through temporary files of 8 bytes per pair in `-tmp DIR` (default: the output's folder). A symmetric store (header flags) is kept in canonical form; `-sym` names the symmetry for text inputs. |
+| `absort -merge [-side S] [-exclude sorted.ab] -o out.ab sorted.ab ...` | Merges `.ab` files that are already sorted (as absort writes them) in one pass, with 3 MB of memory per input, and removes duplicates (`-` reads one input, or the exclude file, from standard input). The output must not be an input. `-exclude` also leaves out the pairs of another sorted `.ab` file (of the same side, unless `-side` is given; not one of the inputs), so the output holds only what the inputs add to it. |
+| `absplit [-b B] [-side S] [-small s.ab] [-large l.ab] in.ab ...` | Splits `.ab` files by b, streaming: pairs with b < B (default 2^20) to `-small`, the others to `-large`, in input order (`-` reads standard input). `-side` sets the outputs' header side; the symmetry flags are passed on. |
 | `ab2keys file.ab ...` | Writes the pairs of `.ab` files as `a,b` lines. |
+| `abexpand [-o out.ab] [in.ab ...]` | Streams a symmetric store (one pair per orbit) out as every pair of each orbit, for NFS_factory; copies a store without symmetry unchanged. Default: standard input to standard output. |
 | `gsc2ab [-o out.ab] in.gsc ...`, `gsc2ab -info in.gsc ...` | Turns compact files of `gpusieve -compact` into one `.ab` file (`-o -`: standard output), or lists their special-q and sizes. Checks each block's CRC. |
 | `lastq.py poly file.ab Q0 Q1 [-side S]` | The special-q of the last pair of an interrupted run, to continue with `-q0`. |
 | `lasnorm.pl` | Rewrites CADO-format relations as las prints them, so that `sort -u` removes relations found by both. |
